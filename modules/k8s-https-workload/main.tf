@@ -1,0 +1,236 @@
+resource "kubernetes_namespace" "this" {
+  metadata {
+    name = var.namespace
+  }
+}
+
+# -----------------------------------------------------------------------------
+# NGINX Ingress Controller (Helm) with GKE Standalone NEG on Port 443
+# -----------------------------------------------------------------------------
+resource "helm_release" "ingress_nginx" {
+  name             = "ingress-nginx"
+  repository       = "https://kubernetes.github.io/ingress-nginx"
+  chart            = "ingress-nginx"
+  version          = var.ingress_nginx_chart_version
+  namespace        = "ingress-nginx"
+  create_namespace = true
+
+  set {
+    name  = "controller.service.type"
+    value = "ClusterIP"
+  }
+
+  # Exposes a GKE standalone NEG on port 443 for the Regional Internal HTTPS LB
+  set {
+    name  = "controller.service.annotations.cloud\\.google\\.com/neg"
+    value = jsonencode({ exposed_ports = { "443" = {} } })
+  }
+}
+
+# -----------------------------------------------------------------------------
+# TLS Certificates (End-to-End HTTPS inside GKE: Ingress + Flask App)
+# -----------------------------------------------------------------------------
+resource "tls_private_key" "app" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "app" {
+  private_key_pem = tls_private_key.app.private_key_pem
+
+  subject {
+    common_name  = var.ingress_host
+    organization = "GKE Internal HTTPS Workload"
+  }
+
+  dns_names             = [var.ingress_host, "${var.app_name}.${var.namespace}.svc.cluster.local"]
+  validity_period_hours = 8760
+
+  allowed_uses = [
+    "key_encipherment",
+    "digital_signature",
+    "server_auth",
+  ]
+}
+
+resource "kubernetes_secret" "app_tls" {
+  metadata {
+    name      = "${var.app_name}-tls"
+    namespace = kubernetes_namespace.this.metadata[0].name
+  }
+
+  type = "kubernetes.io/tls"
+
+  data = {
+    "tls.crt" = tls_self_signed_cert.app.cert_pem
+    "tls.key" = tls_private_key.app.private_key_pem
+  }
+}
+
+# -----------------------------------------------------------------------------
+# Flask HTTPS Application (Port 8443 over TLS)
+# -----------------------------------------------------------------------------
+resource "kubernetes_config_map" "flask_code" {
+  metadata {
+    name      = "${var.app_name}-code"
+    namespace = kubernetes_namespace.this.metadata[0].name
+  }
+
+  data = {
+    "app.py" = <<-EOT
+      from flask import Flask, jsonify, request
+
+      app = Flask(__name__)
+
+      @app.route("/healthz")
+      def healthz():
+          return jsonify({"status": "ok", "tls": request.is_secure}), 200
+
+      @app.route("/")
+      def index():
+          return jsonify({
+              "message": "Hello from Flask over end-to-end HTTPS!",
+              "scheme": request.scheme,
+              "is_secure": request.is_secure,
+              "host": request.host
+          }), 200
+    EOT
+  }
+}
+
+resource "kubernetes_deployment" "flask_app" {
+  metadata {
+    name      = var.app_name
+    namespace = kubernetes_namespace.this.metadata[0].name
+    labels = {
+      app = var.app_name
+    }
+  }
+
+  spec {
+    replicas = 2
+
+    selector {
+      match_labels = {
+        app = var.app_name
+      }
+    }
+
+    template {
+      metadata {
+        labels = {
+          app = var.app_name
+        }
+      }
+
+      spec {
+        container {
+          name    = "flask"
+          image   = "python:3.12-slim"
+          command = ["/bin/sh", "-c"]
+          args = [
+            "pip install --no-cache-dir flask gunicorn && gunicorn --bind 0.0.0.0:8443 --certfile=/certs/tls.crt --keyfile=/certs/tls.key app:app"
+          ]
+          working_dir = "/app"
+
+          port {
+            container_port = 8443
+          }
+
+          volume_mount {
+            name       = "app-code"
+            mount_path = "/app"
+            read_only  = true
+          }
+
+          volume_mount {
+            name       = "tls-certs"
+            mount_path = "/certs"
+            read_only  = true
+          }
+        }
+
+        volume {
+          name = "app-code"
+          config_map {
+            name = kubernetes_config_map.flask_code.metadata[0].name
+          }
+        }
+
+        volume {
+          name = "tls-certs"
+          secret {
+            secret_name = kubernetes_secret.app_tls.metadata[0].name
+          }
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_service" "flask_app" {
+  metadata {
+    name      = var.app_name
+    namespace = kubernetes_namespace.this.metadata[0].name
+  }
+
+  spec {
+    selector = {
+      app = var.app_name
+    }
+
+    port {
+      name        = "https"
+      port        = 443
+      target_port = 8443
+    }
+
+    type = "ClusterIP"
+  }
+}
+
+# -----------------------------------------------------------------------------
+# NGINX Ingress Resource (Re-encrypts over HTTPS to Flask Pod)
+# -----------------------------------------------------------------------------
+resource "kubernetes_ingress_v1" "flask_app" {
+  depends_on = [helm_release.ingress_nginx]
+
+  metadata {
+    name      = var.app_name
+    namespace = kubernetes_namespace.this.metadata[0].name
+    annotations = {
+      # Enforces HTTPS between NGINX Ingress and the Flask backend pod
+      "nginx.ingress.kubernetes.io/backend-protocol" = "HTTPS"
+      "nginx.ingress.kubernetes.io/ssl-redirect"     = "true"
+    }
+  }
+
+  spec {
+    ingress_class_name = "nginx"
+
+    tls {
+      hosts       = [var.ingress_host]
+      secret_name = kubernetes_secret.app_tls.metadata[0].name
+    }
+
+    rule {
+      host = var.ingress_host
+
+      http {
+        path {
+          path      = "/"
+          path_type = "Prefix"
+
+          backend {
+            service {
+              name = kubernetes_service.flask_app.metadata[0].name
+              port {
+                number = 443
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

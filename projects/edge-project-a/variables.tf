@@ -1,0 +1,39 @@
+variable "project_id" {
+  description = "GCP Project ID for Project A (Edge / Consumer)."
+  type        = string
+}
+
+variable "create_project" {
+  description = "Create Project A from scratch via google_project."
+  type        = bool
+  default     = true
+}
+
+variable "billing_account" {
+  description = "GCP Billing Account ID (required when create_project = true)."
+  type        = string
+  default     = null
+}
+
+variable "org_id" {
+  description = "GCP Organization ID (optional, used when create_project = true and folder_id is unset)."
+  type        = string
+  default     = null
+}
+
+variable "folder_id" {
+  description = "GCP Folder ID (optional, used when create_project = true)."
+  type        = string
+  default     = null
+}
+
+variable "region" {
+  description = "GCP region."
+  type        = string
+  default     = "us-central1"
+}
+
+variable "state_bucket" {
+  description = "GCS bucket storing Terraform remote state for producer projects."
+  type        = string
+}

@@ -1,0 +1,29 @@
+# Read Producer Project B's PSC Service Attachment from its isolated state
+data "terraform_remote_state" "project_b" {
+  backend = "gcs"
+  config = {
+    bucket = var.state_bucket
+    prefix = "projects/workload-project-b"
+  }
+}
+
+# To add Project C, D, E..., add a terraform_remote_state block above and
+# add one entry to psc_backends below.
+module "edge_ingress" {
+  source = "../../modules/edge-ingress"
+
+  project_id          = var.project_id
+  create_project      = var.create_project
+  billing_account     = var.billing_account
+  org_id              = var.org_id
+  folder_id           = var.folder_id
+  region              = var.region
+  default_backend_key = "project-b"
+
+  psc_backends = {
+    project-b = {
+      service_attachment = data.terraform_remote_state.project_b.outputs.psc_service_attachment
+      hosts              = ["b.example.com"]
+    }
+  }
+}

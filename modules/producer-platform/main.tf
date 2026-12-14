@@ -1,0 +1,310 @@
+# -----------------------------------------------------------------------------
+# Optional GCP Project Creation & API Enablement
+# -----------------------------------------------------------------------------
+resource "google_project" "this" {
+  count           = var.create_project ? 1 : 0
+  name            = var.project_id
+  project_id      = var.project_id
+  billing_account = var.billing_account
+  org_id          = var.org_id
+  folder_id       = var.folder_id
+}
+
+locals {
+  project_id = var.create_project ? google_project.this[0].project_id : var.project_id
+}
+
+resource "google_project_service" "apis" {
+  for_each = var.enable_apis ? toset([
+    "compute.googleapis.com",
+    "container.googleapis.com",
+  ]) : toset([])
+  project            = local.project_id
+  service            = each.value
+  disable_on_destroy = false
+}
+
+# -----------------------------------------------------------------------------
+# VPC B & Subnets (GKE, Proxy-Only for ILB, PSC NAT for Service Attachment)
+# -----------------------------------------------------------------------------
+resource "google_compute_network" "vpc" {
+  project                 = local.project_id
+  name                    = var.vpc_name
+  auto_create_subnetworks = false
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_compute_subnetwork" "gke" {
+  project                  = local.project_id
+  name                     = "${var.vpc_name}-gke"
+  ip_cidr_range            = var.gke_subnet_cidr
+  region                   = var.region
+  network                  = google_compute_network.vpc.id
+  private_ip_google_access = true
+
+  secondary_ip_range {
+    range_name    = "gke-pods"
+    ip_cidr_range = var.pods_cidr
+  }
+
+  secondary_ip_range {
+    range_name    = "gke-services"
+    ip_cidr_range = var.services_cidr
+  }
+}
+
+# Required by Regional Internal Application Load Balancer (INTERNAL_MANAGED)
+resource "google_compute_subnetwork" "proxy_only" {
+  project       = local.project_id
+  name          = "${var.vpc_name}-proxy-only"
+  ip_cidr_range = var.proxy_only_subnet_cidr
+  region        = var.region
+  network       = google_compute_network.vpc.id
+  purpose       = "REGIONAL_MANAGED_PROXY"
+  role          = "ACTIVE"
+}
+
+# Required by Private Service Connect Service Attachment for source NAT
+resource "google_compute_subnetwork" "psc_nat" {
+  project       = local.project_id
+  name          = "${var.vpc_name}-psc-nat"
+  ip_cidr_range = var.psc_nat_subnet_cidr
+  region        = var.region
+  network       = google_compute_network.vpc.id
+  purpose       = "PRIVATE_SERVICE_CONNECT"
+}
+
+# Cloud Router + NAT so private GKE nodes can pull images without public IPs
+resource "google_compute_router" "nat_router" {
+  project = local.project_id
+  name    = "${var.vpc_name}-router"
+  region  = var.region
+  network = google_compute_network.vpc.id
+}
+
+resource "google_compute_router_nat" "nat" {
+  project                            = local.project_id
+  name                               = "${var.vpc_name}-nat"
+  router                             = google_compute_router.nat_router.name
+  region                             = var.region
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
+}
+
+# Allow GCP health checks & ILB Envoy proxies to reach GKE pods on HTTPS (443/8443)
+resource "google_compute_firewall" "allow_ilb_and_hc" {
+  project = local.project_id
+  name    = "${var.vpc_name}-allow-ilb-https"
+  network = google_compute_network.vpc.id
+
+  allow {
+    protocol = "tcp"
+    ports    = ["443", "8443"]
+  }
+
+  source_ranges = [
+    var.proxy_only_subnet_cidr,
+    "35.191.0.0/16",
+    "130.211.0.0/22",
+  ]
+  target_tags = ["gke-private-node"]
+}
+
+# -----------------------------------------------------------------------------
+# Private GKE Cluster
+# -----------------------------------------------------------------------------
+resource "google_container_cluster" "primary" {
+  project  = local.project_id
+  name     = "gke-${var.project_name}"
+  location = var.region
+
+  network    = google_compute_network.vpc.id
+  subnetwork = google_compute_subnetwork.gke.id
+
+  remove_default_node_pool = true
+  initial_node_count       = 1
+
+  ip_allocation_policy {
+    cluster_secondary_range_name  = "gke-pods"
+    services_secondary_range_name = "gke-services"
+  }
+
+  private_cluster_config {
+    enable_private_nodes    = true
+    enable_private_endpoint = false
+    master_ipv4_cidr_block  = var.master_ipv4_cidr_block
+  }
+
+  master_authorized_networks_config {
+    dynamic "cidr_blocks" {
+      for_each = var.authorized_networks
+      content {
+        cidr_block   = cidr_blocks.value.cidr_block
+        display_name = cidr_blocks.value.display_name
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [node_pool, initial_node_count]
+  }
+}
+
+resource "google_container_node_pool" "primary_nodes" {
+  project    = local.project_id
+  name       = "primary-pool"
+  location   = var.region
+  cluster    = google_container_cluster.primary.name
+  node_count = 1
+
+  node_config {
+    machine_type = "e2-medium"
+    tags         = ["gke-private-node"]
+    oauth_scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+  }
+}
+
+# -----------------------------------------------------------------------------
+# Regional Internal HTTPS Load Balancer (INTERNAL_MANAGED)
+# -----------------------------------------------------------------------------
+resource "google_compute_region_health_check" "ilb_https" {
+  project = local.project_id
+  name    = "hc-ilb-https-${var.project_name}"
+  region  = var.region
+
+  https_health_check {
+    port         = 443
+    request_path = "/healthz"
+  }
+}
+
+resource "google_compute_region_backend_service" "ilb" {
+  project               = local.project_id
+  name                  = "bs-ilb-https-${var.project_name}"
+  region                = var.region
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  # End-to-end HTTPS: ILB re-encrypts traffic to GKE NGINX Ingress
+  protocol      = "HTTPS"
+  health_checks = [google_compute_region_health_check.ilb_https.id]
+
+  dynamic "backend" {
+    for_each = var.gke_neg_ids
+    content {
+      group           = backend.value
+      balancing_mode  = "RATE"
+      max_rate_per_endpoint = 100
+    }
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "google_compute_region_url_map" "ilb" {
+  project         = local.project_id
+  name            = "urlmap-ilb-${var.project_name}"
+  region          = var.region
+  default_service = google_compute_region_backend_service.ilb.id
+}
+
+resource "tls_private_key" "ilb" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "ilb" {
+  private_key_pem = tls_private_key.ilb.private_key_pem
+
+  subject {
+    common_name  = var.ilb_tls_common_name
+    organization = "Producer ILB"
+  }
+
+  validity_period_hours = 8760
+
+  allowed_uses = [
+    "key_encipherment",
+    "digital_signature",
+    "server_auth",
+  ]
+}
+
+resource "google_compute_region_ssl_certificate" "ilb" {
+  project     = local.project_id
+  region      = var.region
+  name_prefix = "ilb-https-cert-"
+  private_key = tls_private_key.ilb.private_key_pem
+  certificate = tls_self_signed_cert.ilb.cert_pem
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "google_compute_region_target_https_proxy" "ilb" {
+  project          = local.project_id
+  name             = "proxy-ilb-https-${var.project_name}"
+  region           = var.region
+  url_map          = google_compute_region_url_map.ilb.id
+  ssl_certificates = [google_compute_region_ssl_certificate.ilb.id]
+}
+
+resource "google_compute_forwarding_rule" "ilb" {
+  project               = local.project_id
+  name                  = "fr-ilb-https-${var.project_name}"
+  region                = var.region
+  ip_protocol           = "TCP"
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  port_range            = "443"
+  target                = google_compute_region_target_https_proxy.ilb.id
+  network               = google_compute_network.vpc.id
+  subnetwork            = google_compute_subnetwork.gke.id
+
+  depends_on = [google_compute_subnetwork.proxy_only]
+}
+
+# -----------------------------------------------------------------------------
+# Private Service Connect (PSC) Service Attachment (Producer)
+# -----------------------------------------------------------------------------
+resource "google_compute_service_attachment" "this" {
+  project               = local.project_id
+  name                  = "psc-sa-${var.project_name}"
+  region                = var.region
+  enable_proxy_protocol = false
+  connection_preference = "ACCEPT_MANUAL"
+  nat_subnets           = [google_compute_subnetwork.psc_nat.id]
+  target_service        = google_compute_forwarding_rule.ilb.id
+
+  dynamic "consumer_accept_lists" {
+    for_each = var.allowed_consumers
+    content {
+      project_id_or_num = consumer_accept_lists.key
+      connection_limit  = consumer_accept_lists.value
+    }
+  }
+}
+
+# -----------------------------------------------------------------------------
+# Optional: Outbound PSC Endpoints (Mutual PSC for Producer <-> Producer)
+# -----------------------------------------------------------------------------
+resource "google_compute_address" "outbound_psc_ip" {
+  for_each     = var.outbound_psc_targets
+  project      = var.project_id
+  name         = "psc-ep-ip-${each.key}"
+  region       = var.region
+  subnetwork   = google_compute_subnetwork.gke.id
+  address_type = "INTERNAL"
+}
+
+resource "google_compute_forwarding_rule" "outbound_psc" {
+  for_each              = var.outbound_psc_targets
+  project               = local.project_id
+  name                  = "psc-ep-${each.key}"
+  region                = var.region
+  network               = google_compute_network.vpc.id
+  ip_address            = google_compute_address.outbound_psc_ip[each.key].id
+  target                = each.value
+  load_balancing_scheme = ""
+}

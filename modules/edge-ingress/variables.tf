@@ -1,0 +1,95 @@
+variable "project_id" {
+  description = "GCP Project ID for Project A (Edge / Consumer)."
+  type        = string
+}
+
+variable "create_project" {
+  description = "Set true to create the GCP project in Terraform; false to use an existing project_id."
+  type        = bool
+  default     = true
+}
+
+variable "billing_account" {
+  description = "Billing account ID (required when create_project = true)."
+  type        = string
+  default     = null
+}
+
+variable "org_id" {
+  description = "GCP Organization ID (optional, used when create_project = true and folder_id is unset)."
+  type        = string
+  default     = null
+}
+
+variable "folder_id" {
+  description = "GCP Folder ID (optional, used when create_project = true)."
+  type        = string
+  default     = null
+}
+
+variable "enable_apis" {
+  description = "Enable required GCP APIs (compute.googleapis.com) as code."
+  type        = bool
+  default     = true
+}
+
+variable "region" {
+  description = "GCP region for VPC A and regional PSC NEGs."
+  type        = string
+  default     = "us-central1"
+}
+
+variable "vpc_name" {
+  description = "Name of VPC A."
+  type        = string
+  default     = "vpc-a-edge"
+}
+
+variable "subnet_cidr" {
+  description = "CIDR range for VPC A subnet."
+  type        = string
+  default     = "10.10.0.0/24"
+}
+
+variable "psc_backends" {
+  description = "Map of producer backends exposed via Private Service Connect. Key is a stable logical name (e.g. 'project-b')."
+  type = map(object({
+    service_attachment = string
+    hosts              = list(string)
+  }))
+}
+
+variable "default_backend_key" {
+  description = "Key in var.psc_backends to use as the URL map default_service."
+  type        = string
+}
+
+variable "cloud_armor_rules" {
+  description = "Additional Cloud Armor WAF rules applied before the default allow rule."
+  type = list(object({
+    priority    = number
+    action      = string
+    description = string
+    expression  = string
+  }))
+  default = [
+    {
+      priority    = 1000
+      action      = "deny(403)"
+      description = "Block common SQLi attacks (OWASP CRS)"
+      expression  = "evaluatePreconfiguredWaf('sqli-v33-stable')"
+    },
+    {
+      priority    = 1001
+      action      = "deny(403)"
+      description = "Block common XSS attacks (OWASP CRS)"
+      expression  = "evaluatePreconfiguredWaf('xss-v33-stable')"
+    }
+  ]
+}
+
+variable "tls_common_name" {
+  description = "Common Name (CN) for the self-signed External LB TLS certificate."
+  type        = string
+  default     = "edge.example.com"
+}

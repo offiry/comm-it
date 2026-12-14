@@ -1,1 +1,322 @@
-# comm-it
+# Multi-Project GCP End-to-End HTTPS Architecture (Terraform Only)
+
+This repository implements a **100% Terraform-managed**, zero-trust, multi-project GCP architecture with **end-to-end HTTPS (TLS) encryption at every single network hop** — from the external user all the way to the Flask application pod inside a private GKE cluster.
+
+```text
+External User
+   │  HTTPS
+   ▼
+[Project A | VPC A]
+  Cloud Armor WAF ──► Global External HTTPS Load Balancer (protocol = HTTPS)
+                            │  HTTPS over Private Service Connect (PSC NEG)
+                            ▼
+[Project B | VPC B]
+  PSC Service Attachment ──► Regional Internal HTTPS Load Balancer (INTERNAL_MANAGED)
+                                   │  HTTPS (Standalone Zonal NEG)
+                                   ▼
+                             Private GKE Cluster
+                                   │  HTTPS
+                                   ▼
+                             NGINX Ingress Controller (backend-protocol: HTTPS)
+                                   │  HTTPS (port 8443)
+                                   ▼
+                             Flask + Gunicorn App Pod
+```
+
+---
+
+## 1. End-to-End HTTPS: Hop-by-Hop Breakdown
+
+| Hop | From → To | Mechanism |
+|---|---|---|
+| **1** | External User → External LB | `google_compute_target_https_proxy` with `google_compute_ssl_certificate` (protected by Cloud Armor) |
+| **2** | External LB → PSC → Internal LB | External `google_compute_backend_service` sets `protocol = "HTTPS"`, re-encrypting traffic over the PSC NEG |
+| **3** | Internal LB → GKE NGINX Ingress | Regional `google_compute_region_backend_service` (`INTERNAL_MANAGED`) sets `protocol = "HTTPS"` + `https_health_check` targeting GKE's standalone NEG on port `443` |
+| **4** | NGINX Ingress → Flask Pod | `kubernetes_ingress_v1` sets `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"`, forwarding TLS traffic to Gunicorn/Flask listening on port `8443` with a mounted `kubernetes.io/tls` Secret |
+
+> **Why two special subnets in VPC B?**
+> 1. `REGIONAL_MANAGED_PROXY` (`proxy_only_subnet`): Required by GCP's Regional Internal Application Load Balancer (`INTERNAL_MANAGED`) to host its Envoy proxies.
+> 2. `PRIVATE_SERVICE_CONNECT` (`psc_nat_subnet`): Required by `google_compute_service_attachment` to perform source NAT for incoming consumer traffic.
+
+### Why Project A Creates a NEG in Terraform, While Project B (and Future Producers) Do Not
+- **Project A (`PRIVATE_SERVICE_CONNECT` NEG — Terraform-managed):** Project A has no GKE cluster. Terraform directly creates `google_compute_region_network_endpoint_group.psc_neg` in `modules/edge-ingress/main.tf` because it points to a static **PSC Service Attachment URI** in a producer project.
+- **Project B+ (`GCE_VM_IP_PORT` Standalone NEG — GKE-managed):** Producer projects **do not** create a NEG resource in Terraform. Instead, `modules/k8s-https-workload/main.tf` sets the `cloud.google.com/neg: '{"exposed_ports": {"443": {}}}'` annotation on the `ingress-nginx` Service. **GKE's NEG controller** automatically creates the zonal NEG(s) and continuously syncs ephemeral NGINX Pod IPs as pods scale or restart — something Terraform should never manage manually. The resulting NEG self-link(s) are then passed via `var.gke_neg_ids` to attach to the Internal HTTPS LB.
+
+### How VPC B Allows Project A to Call It (3 Layers of Permission)
+VPC B allows Project A to call it through **3 layers of explicit permission** in `modules/producer-platform/main.tf`:
+
+1. **PSC Service Attachment Whitelist (`consumer_accept_lists`):**
+   - `connection_preference = "ACCEPT_MANUAL"` denies all consumers by default.
+   - `dynamic "consumer_accept_lists"` explicitly whitelists **Project A's Project ID** (passed via `allowed_consumers` in `projects/workload-project-b/main.tf`) with a `connection_limit`.
+   - If Project A is not in that list, GCP blocks the PSC NEG from connecting.
+2. **PSC Source NAT (`psc_nat_subnet`: `10.20.17.0/24`):**
+   - Once Project A is whitelisted, GCP tunnels Project A's traffic into VPC B and translates (source-NATs) it to an IP from `psc_nat_subnet` (`10.20.17.0/24`), delivering it to VPC B's Internal HTTPS Load Balancer (`google_compute_forwarding_rule.ilb`).
+3. **VPC B Firewall Rule (`allow_ilb_and_hc`):**
+   - `google_compute_firewall.allow_ilb_and_hc` allows TCP `443` / `8443` to GKE nodes (`target_tags = ["gke-private-node"]`) from:
+     - `var.proxy_only_subnet_cidr` (`10.20.16.0/24`) — the Internal HTTPS LB's Envoy proxies
+     - `35.191.0.0/16` and `130.211.0.0/22` — GCP health-check probes
+
+> **Key detail:** VPC B's firewall **never** needs to allow Project A's IP range (`10.10.0.0/24`), because GKE pods only ever see traffic coming from VPC B's own Internal LB Envoy proxies (`10.20.16.x`).
+
+---
+
+## 2. Folder Structure & Why It Is Divided This Way
+
+```text
+├── bootstrap/                      # Hardened GCS state bucket + Workload Identity Federation (WIF)
+├── modules/                        # Reusable, DRY infrastructure blueprints
+│   ├── edge-ingress/               # Project A: VPC A, Cloud Armor, PSC NEGs, External HTTPS LB
+│   ├── producer-platform/          # Project B+: VPC, Subnets, GKE, ILB HTTPS, PSC Attachment, Mutual PSC
+│   └── k8s-https-workload/         # Terraform-only K8s: Helm NGINX Ingress, TLS Secrets, Flask HTTPS app
+└── projects/                       # Live project deployments (1 isolated state per project)
+    ├── workload-project-b/         # Producer B (must be applied before Project A's PSC NEG)
+    └── edge-project-a/             # Consumer / Edge (reads producer outputs via remote state)
+```
+
+### Why `modules/` + `projects/` instead of numbered folders (`01-`, `02-`, `03-`)?
+This repository was designed from day one with **future projects (C, D, E...)** in mind — both for **scaling** and **fault tolerance**:
+- **Fault Tolerance & Blast Radius Isolation:** If a misconfiguration, bad GKE upgrade, or quota exhaustion happens in Project B, it cannot take down Project C or the Edge perimeter in Project A. Each project has its own VPC, IAM boundary, and GCS Terraform state file.
+- **Independent Scaling & Regional Expansion:** New workload projects can be spun up in different regions (or as active-active regional replicas for failover) and plugged into Project A's Global External HTTPS Load Balancer without touching existing workloads.
+- **By role, not by number:** Numbered folders (`01-`, `02-`, `03-`) break down as soon as you scale beyond two projects because multi-project infrastructure is a **Producer–Consumer (Hub-and-Spoke) graph**, not a linear pipeline.
+- **Dependency direction:** Even though traffic flows `A → B`, **Terraform dependency flows `B → A`**, because Project A's PSC NEG requires Project B's `service_attachment` URI.
+- **DRY at scale:** Adding Project C or D only requires a thin wrapper in `projects/workload-project-c/` calling `modules/producer-platform`, with zero duplicated LB or VPC code.
+
+---
+
+## 3. State Separation & Protection (GCS + WIF)
+
+### State Separation per Project
+Each directory under `projects/` has its own `backend.tf` pointing to a central GCS bucket with a unique `prefix`:
+- `projects/workload-project-b`
+- `projects/edge-project-a`
+
+**Benefits:** Smaller blast radius, independent state locking (Project C's `apply` never blocks Project B), and faster `terraform plan`.
+
+### State Bucket Hardening & Workload Identity Federation (WIF)
+In `bootstrap/main.tf`, the GCS state bucket is protected so **only the CI/CD workflow can modify state**:
+- **Keyless CI/CD via WIF:** A `google_iam_workload_identity_pool` + OIDC provider for GitHub Actions binds `attribute.repository` strictly to this repo (`google_service_account.tf_ci`). No long-lived JSON service account keys exist.
+- **Least-Privilege IAM:**
+  - `roles/storage.objectAdmin` is granted **only** to the CI/CD Service Account (`tf_ci`).
+  - Human engineers only receive `roles/storage.objectViewer` (read-only) — preventing manual `terraform apply` from laptops.
+- **Bucket Safeguards:**
+  - `uniform_bucket_level_access = true` & `public_access_prevention = "enforced"`
+  - `versioning { enabled = true }` (recovers previous `.tfstate` revisions)
+  - `soft_delete_policy` (7-day recovery window)
+  - `lifecycle { prevent_destroy = true }`
+
+---
+
+## 4. Terraform Design Choices: `for_each`, `dynamic`, `count`, & `lifecycle`
+
+### Why `for_each` Instead of `count`
+In `modules/edge-ingress`, PSC NEGs and Backend Services use `for_each = var.psc_backends` (keyed by project name like `"project-b"`, `"project-c"`).
+
+**What goes wrong with `count`?**
+`count` tracks resources by **numeric index** (`[0]`, `[1]`, `[2]`). Suppose you have `["project-b", "project-c", "project-d"]` and you remove `"project-c"`:
+- Before: `[0] = project-b`, `[1] = project-c`, `[2] = project-d` (the live `project-d` in GCP).
+- After removing `"project-c"`: `[0] = project-b`, `[1] = project-d`, and `[2]` no longer exists.
+- Terraform sees `[1]` changed from `project-c` to `project-d` (immutable `name` → **destroy & recreate**) and `[2]` is gone (**destroy live `project-d`**).
+- Result: **Removing `project-c` causes an outage on `project-d`.**
+
+With **`for_each`**, resources are keyed by stable strings (`["project-b"]`, `["project-d"]`), so removing `"project-c"` **only destroys `["project-c"]`**. (`count` should only be used for simple boolean on/off toggles.)
+
+### Where `dynamic` Blocks Are Used (and Why)
+`dynamic` is used **only for repeatable nested blocks inside a single resource** (never for top-level resources, which use `for_each`):
+1. `google_compute_url_map` (`modules/edge-ingress`): `dynamic "host_rule"` and `dynamic "path_matcher"` automatically add routing rules for every entry in `var.psc_backends`.
+2. `google_compute_security_policy` (`modules/edge-ingress`): `dynamic "rule"` injects Cloud Armor WAF rules (SQLi, XSS, etc.) from a list variable.
+3. `google_compute_service_attachment` (`modules/producer-platform`): `dynamic "consumer_accept_lists"` whitelists multiple consumer project IDs + connection limits.
+4. `google_container_cluster` (`modules/producer-platform`): `dynamic "cidr_blocks"` inside `master_authorized_networks_config`.
+5. `google_compute_region_backend_service` (`modules/producer-platform`): `dynamic "backend"` attaches GKE standalone NEGs.
+
+### Where `lifecycle` Blocks Are Used
+- **`create_before_destroy = true`** on `google_compute_backend_service`, `google_compute_region_network_endpoint_group`, `google_compute_ssl_certificate`, and `google_compute_region_ssl_certificate`: GCP rejects deleting a backend service, NEG, or SSL cert while a URL Map or HTTPS Proxy still references it. `create_before_destroy` creates the replacement, swaps the reference, and then deletes the old resource with zero downtime.
+- **`prevent_destroy = true`** on `google_storage_bucket.tf_state` in `bootstrap/main.tf`.
+- **`ignore_changes = [node_pool, initial_node_count]`** on `google_container_cluster` because node pools are managed separately via `google_container_node_pool`.
+
+---
+
+## 5. Scaling & Extended Topologies (Beyond the Diagram)
+
+### How to Add Project C, D, E... (What Changes in Project A?)
+1. **Create the new producer** (`projects/workload-project-c/`) calling `modules/producer-platform` + `modules/k8s-https-workload`, with Project A's ID in `allowed_consumers`.
+2. **Update `projects/edge-project-a/main.tf`** (~5 lines):
+   - Add `data "terraform_remote_state" "project_c"`
+   - Add one entry to `psc_backends`:
+     ```hcl
+     project-c = {
+       service_attachment = data.terraform_remote_state.project_c.outputs.psc_service_attachment
+       hosts              = ["c.example.com"]
+     }
+     ```
+   `for_each` + `dynamic` blocks automatically provision the new PSC NEG, HTTPS Backend Service, Cloud Armor attachment, and URL Map host rule.
+
+#### Routing Across Projects & Multiple Services in One Cluster
+When routing by path (e.g., `api.example.com/api/b/...` vs `api.example.com/api/c/...`), **Project A** picks the VPC and **NGINX Ingress** picks the Kubernetes Service:
+
+```text
+https://api.example.com/api/b/... ──► Project A (URL Map path_rule) ──► PSC NEG B ──► VPC B
+https://api.example.com/api/c/... ──► Project A (URL Map path_rule) ──► PSC NEG C ──► VPC C
+
+Inside VPC B (2 Services in 1 GKE Cluster):
+  Internal HTTPS LB ──► NGINX Ingress
+                           ├── /api/b/orders/* ──► orders-svc:443 (HTTPS Pod)
+                           └── /api/b/users/*  ──► users-svc:443  (HTTPS Pod)
+```
+
+### Connecting Two Consumers / Workloads to Each Other (Mutual PSC)
+PSC is **unidirectional** (Consumer → Producer). Two pure consumers cannot initiate traffic to each other directly over PSC. To let **Project B** and **Project C** communicate privately over PSC:
+- **Both projects act as both Producer and Consumer (Mutual PSC):**
+  - Each exposes a `google_compute_service_attachment` and whitelists the other project in `allowed_consumers` (`dynamic "consumer_accept_lists"`).
+  - Each creates an outbound **PSC Endpoint** (`google_compute_address` + `google_compute_forwarding_rule` with `load_balancing_scheme = ""`) via `var.outbound_psc_targets` (`for_each`) in `modules/producer-platform`.
+
+```text
+[Project B | VPC B]                              [Project C | VPC C]
+  GKE Pod ──► PSC Endpoint (outbound) ───────────► PSC Service Attachment ──► ILB ──► GKE
+  GKE ◄── ILB ◄── PSC Service Attachment ◄──────── PSC Endpoint (outbound) ◄── GKE Pod
+```
+
+- *(Alternative: **VPC Peering** or **Network Connectivity Center** if full L3 pod/VM IP routing is needed instead of specific HTTPS services — though Mutual PSC is preferred for zero-trust and supports overlapping VPC CIDRs.)*
+
+### Multiple GKE Clusters Under the Same VPC (NEGs + Internal HTTPS LB)
+Because a GCP VPC is global and supports multiple secondary IP ranges, a single producer VPC (e.g., VPC B) can host **2 or more GKE clusters** (for workload/compliance isolation, blue/green GKE upgrades, or multi-region clusters).
+
+```text
+PSC Service Attachment ──► Internal HTTPS LB (VPC B)
+                              ├── /orders/* ──► NEG (Cluster 1 NGINX Ingress) ──► Orders Pod (HTTPS)
+                              └── /users/*  ──► NEG (Cluster 2 NGINX Ingress) ──► Users Pod  (HTTPS)
+```
+
+- **How routing works:** Each GKE cluster's `ingress-nginx` Service exposes its own **Standalone Zonal NEG(s)** via the `cloud.google.com/neg` annotation (pointing directly to Pod IPs on port `443`, bypassing `kube-proxy`).
+- **Attaching NEGs to the Internal HTTPS LB:**
+  - **Different apps per cluster:** Create one `google_compute_region_backend_service` per cluster (`for_each`), attach each cluster's NEG(s), and add `path_rule` / `host_rule` entries in `google_compute_region_url_map` (e.g., `/orders/*` → Cluster 1 NEG, `/users/*` → Cluster 2 NEG).
+  - **Blue/green upgrades or active-active:** Attach both clusters' NEGs to the same Backend Service (or use `weighted_backend_services` in `google_compute_region_url_map` for gradual traffic shifting).
+- **Zero impact on Project A:** The ILB Forwarding Rule and PSC Service Attachment stay unchanged — Project A does not need to know how many GKE clusters sit behind VPC B's Internal HTTPS LB.
+
+---
+
+## 6. Architecture Trade-offs (Pros & Cons)
+
+### Pros
+- **Zero-Trust / Private Backends:** GKE nodes have no public IPs; no VPC peering is required; overlapping IP ranges between projects are supported by PSC.
+- **Blast Radius Isolation:** Separate GCP projects, VPCs, and Terraform state files isolate security boundaries and deployment failures.
+- **Edge Security:** Centralized Cloud Armor WAF filtering before traffic ever crosses into workload VPCs.
+
+### Cons / Downsides
+- **Higher Cost:** You pay for a Global External ALB, Regional Internal ALB, PSC data processing/endpoints, Cloud NAT, and GKE control plane per producer project.
+- **Added Latency:** Every request traverses multiple L7 proxy hops (`GFE → PSC → Internal Envoy ILB → NGINX Ingress → Gunicorn/Flask`).
+- **Operational Complexity:** Every producer VPC requires 2 dedicated special-purpose subnets (`REGIONAL_MANAGED_PROXY` and `PRIVATE_SERVICE_CONNECT`), and TLS certificates must be managed/rotated at every hop.
+
+### Why Private Service Connect (PSC) Instead of VPC Peering?
+**VPC Peering** connects two VPCs directly at Layer 3 (IP-level), whereas **PSC** exposes only a single Load Balancer/Service privately across projects:
+
+| Feature | VPC Peering | Private Service Connect (PSC) |
+|---|---|---|
+| **Overlapping IPs** | **Not allowed** — every VPC (`A, B, C, D...`) must use unique CIDRs | **Allowed** — PSC performs Source NAT at the boundary |
+| **Access Scope** | **Full network-level** routing (relies on firewall rules to restrict) | **Service-level (Zero Trust)** — exposes *only* the Internal LB |
+| **Direction** | Bidirectional L3 routing | Unidirectional (Consumer → Producer) |
+| **Scale & Transitivity** | Non-transitive (`A↔B` + `B↔C` ≠ `A↔C`); hits VPC peering limits | Scales cleanly to many producers/consumers |
+
+---
+
+## 7. IP Addressing, CIDR Sizing & Static IPs
+
+### Inventory of IPs & CIDRs Created
+| Component | Resource / Variable | CIDR / Type | Purpose |
+|---|---|---|---|
+| **External LB IP (Project A)** | `google_compute_global_address.lb_ip` | Static Global Public IP | Stable public IP for DNS `A` records |
+| **VPC A Subnet** | `subnet_cidr` | `10.10.0.0/24` | Edge subnet hosting PSC NEGs |
+| **VPC B GKE Nodes** | `gke_subnet_cidr` | `10.20.0.0/20` | Primary subnet for private GKE nodes & ILB |
+| **VPC B GKE Pods** | `pods_cidr` | `10.24.0.0/14` | Secondary range for GKE Pod IPs |
+| **VPC B GKE Services** | `services_cidr` | `10.28.0.0/20` | Secondary range for Kubernetes `ClusterIP` services |
+| **VPC B Proxy-Only** | `proxy_only_subnet_cidr` | `10.20.16.0/24` | `REGIONAL_MANAGED_PROXY` Envoy proxies for ILB |
+| **VPC B PSC NAT** | `psc_nat_subnet_cidr` | `10.20.17.0/24` | `PRIVATE_SERVICE_CONNECT` source NAT for PSC |
+| **GKE Control Plane** | `master_ipv4_cidr_block` | `172.16.0.0/28` | Private GKE API server peering range |
+| **Mutual PSC IP (Optional)** | `google_compute_address.outbound_psc_ip` | Static Internal IP | Deterministic IP for outbound PSC endpoints |
+| **Health Checks Firewall** | `allow_ilb_and_hc` | `35.191.0.0/16`, `130.211.0.0/22` | Google Cloud's fixed LB health-check probe ranges |
+
+### Why These Specific Ranges & Static IPs Were Chosen
+- **Clean RFC 1918 Separation (`10.10.x` vs `10.20.x` vs `172.16.x`):** Using distinct blocks makes packet captures, firewall rules, and logs immediately readable (`10.10.*` = Edge A, `10.20.*` = Producer B). Even though PSC performs NAT and allows overlapping CIDRs across projects, keeping defaults non-overlapping avoids confusion if VPC Peering or NCC is ever added later.
+- **Right-Sized GKE CIDRs:**
+  - `10.24.0.0/14` (262,144 IPs) for **Pods** because VPC-native GKE reserves a `/24` (or `/25`) per node; a large block prevents Pod IP exhaustion when autoscaling.
+  - `10.20.0.0/20` (4,096 IPs) for **Nodes** and `10.28.0.0/20` for **Services** give plenty of room without wasting `10.0.0.0/8`.
+  - `172.16.0.0/28` is the exact `/28` size required by GKE for `master_ipv4_cidr_block`.
+- **Proxy-Only & PSC NAT Subnets (`/24`):** GCP requires dedicated subnets for `REGIONAL_MANAGED_PROXY` and `PRIVATE_SERVICE_CONNECT`; `/24` (256 IPs) provides headroom for Envoy proxy scaling and concurrent PSC consumer connections.
+- **Why Static IP on External LB, but Ephemeral on Internal LB:**
+  - The **External LB** uses a static `google_compute_global_address` so external DNS records never break if the forwarding rule is replaced.
+  - The **Internal LB** does not need a static IP reservation because Project A connects to it by **PSC Service Attachment URI**, not by raw IP.
+  - Optional **Mutual PSC endpoints** (`outbound_psc_ip`) reserve a static internal IP so consumer pods/internal DNS have a predictable destination IP.
+
+### How Cross-VPC Packet Source IPs Work (PSC Source NAT)
+Project A does not "impersonate" VPC B's IP range on its own — **GCP's Private Service Connect performs Source NAT (SNAT)** at the boundary into VPC B:
+1. **In VPC A:** The External LB / PSC NEG sends traffic from `10.10.0.x`.
+2. **At Project B's PSC Service Attachment:** GCP rewrites the packet's source IP to an IP from **VPC B's `psc_nat_subnet` (`10.20.17.0/24`)**.
+3. **Inside VPC B:** To the Internal HTTPS LB, the request appears to originate from `10.20.17.x` (a local IP inside VPC B).
+4. **To GKE Pods:** The Internal HTTPS LB's Envoy proxy (`10.20.16.x` in `proxy_only_subnet`) forwards the request to the GKE NGINX Ingress pod (`10.24.x.x`).
+
+Because of this NAT boundary, VPC B never needs to route `10.10.0.0/24`, and overlapping VPC CIDRs between projects cannot collide. **This also means future projects (C, D, E...) can reuse the exact same default IP CIDRs (`10.20.0.0/20`, `10.24.0.0/14`, etc.) with zero impact** — even in Mutual PSC (`B ↔ C`), because Project A and peer consumers connect via Service Attachment URIs / local PSC Endpoint IPs rather than raw producer CIDRs. *(Overlapping CIDRs would only become an issue if you replaced PSC with VPC Peering or NCC.)*
+
+---
+
+## 8. Deployment Order
+
+### Prerequisites & Assumptions (Nothing Exists Beforehand)
+By default (`create_project = true`, `enable_apis = true`), Terraform creates **Project A** and **Project B** from scratch via `google_project` and enables `compute.googleapis.com` and `container.googleapis.com` via `google_project_service`.
+
+**Assumptions:**
+- **Billing Account (`billing_account`) already exists:** A GCP Billing Account cannot be created by Terraform (it requires payment/invoice setup in the GCP Console) and is required to enable APIs and provision GKE/Load Balancers.
+- **Organization ID (`org_id`) & Folder ID (`folder_id`) are optional:** An `org_id` (if used) exists beforehand via Google Workspace / Cloud Identity; a `folder_id` can either be pre-existing or created via `google_folder` if an `org_id` is present. Leaving both `null` works for standalone accounts with a valid `billing_account`.
+- **Permissions:** The identity running Terraform has `roles/resourcemanager.projectCreator` and `roles/billing.user` (or `create_project = false` is set to deploy into pre-existing sandbox projects).
+
+1. **Bootstrap State & WIF** (one-time, in your seed/admin project):
+   ```bash
+   cd bootstrap
+   terraform init && terraform apply
+   ```
+2. **Deploy Producer (Project B)** — update `backend.tf` with your state bucket name, then create `terraform.tfvars` from the example (filling in `project_id` and `consumer_project_a_id`):
+   ```bash
+   cd projects/workload-project-b
+   cp terraform.tfvars.example terraform.tfvars
+   terraform init && terraform apply
+   ```
+   A **self-link** is Google Cloud's full resource URL for a NEG (it identifies the NEG itself — not the individual pod IPs inside it). Because `modules/k8s-https-workload/main.tf` annotates `ingress-nginx` with `cloud.google.com/neg`, GKE creates the NEG(s) automatically (usually one per zone).
+
+   After the first `terraform apply`, list the GKE-created NEGs:
+   ```bash
+   gcloud compute network-endpoint-groups list \
+     --project=<PROJECT_B_ID> \
+     --format="table(name,zone,selfLink)"
+   ```
+   Copy every `selfLink` value GKE created for the ingress into `projects/workload-project-b/terraform.tfvars`:
+   ```hcl
+   gke_neg_ids = [
+     "https://www.googleapis.com/compute/v1/projects/<PROJECT_B_ID>/zones/us-central1-a/networkEndpointGroups/k8s1-...",
+     "https://www.googleapis.com/compute/v1/projects/<PROJECT_B_ID>/zones/us-central1-b/networkEndpointGroups/k8s1-...",
+   ]
+   ```
+   Then run `terraform apply` again from `projects/workload-project-b` to attach the NEG(s) to the Internal HTTPS Load Balancer:
+   ```bash
+   terraform apply
+   ```
+3. **Deploy Edge (Project A)** — update `backend.tf` with your state bucket name, then create `terraform.tfvars` from the example:
+   ```bash
+   cd projects/edge-project-a
+   cp terraform.tfvars.example terraform.tfvars
+   terraform init && terraform apply
+   ```
+
+### Running Locally from Your PC (If You Have Privileges)
+If you have the required GCP permissions on your personal/admin account and want to run everything directly from your machine:
+1. **Install tools:** `terraform` (`>= 1.6.0`) and the Google Cloud CLI (`gcloud`).
+2. **Authenticate Terraform to GCP** using Application Default Credentials (ADC):
+   ```bash
+   gcloud auth login
+   gcloud auth application-default login
+   ```
+3. **State bucket:** Either run `bootstrap/` first and set the bucket name in each `backend.tf` (making sure your user has `roles/storage.objectAdmin` on that bucket), or temporarily comment out `backend "gcs"` in `backend.tf` to use local state for a quick test. *(Note: if using local state, update `data "terraform_remote_state" "project_b"` in `projects/edge-project-a/main.tf` to `backend = "local"` with `path = "../workload-project-b/terraform.tfstate"`.)*
+4. **Run Steps 1–3 above** (`terraform init && terraform apply`) using your filled-in `terraform.tfvars` files.
+
+### Running via GitHub Actions (CI/CD)
+Because `*.tfvars` is gitignored, a GitHub Actions workflow does not commit `terraform.tfvars`. Instead:
+1. Authenticate to GCP without JSON keys using `google-github-actions/auth` + the **WIF** pool/provider created in `bootstrap/main.tf`.
+2. Pass project IDs and environment values via **GitHub Actions Secrets/Variables** mapped to `TF_VAR_*` environment variables (e.g., `TF_VAR_project_id`, `TF_VAR_consumer_project_a_id`, `TF_VAR_state_bucket`).
+3. Run `terraform plan` on pull requests and `terraform apply` only on protected `main` merges.
