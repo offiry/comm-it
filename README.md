@@ -53,7 +53,7 @@ VPC B allows Project A to call it through **3 layers of explicit permission** in
 
 1. **PSC Service Attachment Whitelist (`consumer_accept_lists`):**
    - `connection_preference = "ACCEPT_MANUAL"` denies all consumers by default.
-   - `dynamic "consumer_accept_lists"` explicitly whitelists **Project A's Project ID** (passed via `allowed_consumers` in `projects/workload-project-b/main.tf`) with a `connection_limit`.
+   - `dynamic "consumer_accept_lists"` explicitly whitelists **Project A's Project ID** (passed via `allowed_consumers` in `projects/workload-project-b/infra/main.tf`) with a `connection_limit`.
    - If Project A is not in that list, GCP blocks the PSC NEG from connecting.
 2. **PSC Source NAT (`psc_nat_subnet`: `10.20.17.0/24`):**
    - Once Project A is whitelisted, GCP tunnels Project A's traffic into VPC B and translates (source-NATs) it to an IP from `psc_nat_subnet` (`10.20.17.0/24`), delivering it to VPC B's Internal HTTPS Load Balancer (`google_compute_forwarding_rule.ilb`).
@@ -121,7 +121,7 @@ Each stack under `projects/` has its own `backend.tf` pointing to a central GCS 
 In `bootstrap/main.tf`, the GCS state bucket is protected so **only the CI/CD workflow on the protected branch can read/modify state**:
 - **Keyless CI/CD via WIF:** A `google_iam_workload_identity_pool` + OIDC provider for GitHub Actions restricts `attribute_condition` to both `var.github_repository` **and** `var.allowed_branch_ref` (default `refs/heads/main`). No long-lived JSON service account keys exist.
 - **Least-Privilege IAM (Why No Broad Human State Reader Group):**
-  - `roles/storage.objectAdmin` on the state bucket is granted **only** to the CI/CD Service Account (`tf_ci`), along with optional folder/billing bindings (`projectCreator`, `owner`, `billing.user`) when `folder_id` / `billing_account` are provided.
+  - `roles/storage.objectAdmin` on the state bucket is granted **only** to the CI/CD Service Account (`tf_ci`), along with optional least-privilege folder/org/billing bindings (`projectCreator`, `projectIamAdmin`, `serviceUsageAdmin`, `compute.*`, `container.admin`, `iam.serviceAccountAdmin`, `iam.serviceAccountUser`, `billing.user`) when `folder_id` / `org_id` / `billing_account` are provided.
   - Broad human `storage.objectViewer` access is intentionally **not** granted, because Terraform state stores `tls_private_key` values in plaintext (`sensitive = true` hides CLI output, not state). In production, replace `tls_private_key` with Google-managed SSL certificates / `cert-manager` / Secret Manager.
 - **Bucket Safeguards:**
   - `uniform_bucket_level_access = true` & `public_access_prevention = "enforced"`
@@ -289,7 +289,7 @@ Because of this NAT boundary, VPC B never needs to route `10.10.0.0/24`, and ove
 ## 8. Deployment Order
 
 ### Prerequisites & Assumptions (Nothing Exists Beforehand)
-By default (`create_project = true`, `enable_apis = true`), Terraform creates **Project A** and **Project B** from scratch via `google_project` and enables `compute.googleapis.com` and `container.googleapis.com` via `google_project_service`.
+By default (`create_project = true`, `enable_apis = true`), Terraform creates **Project A** and **Project B** from scratch via `google_project` and enables `compute.googleapis.com`, `container.googleapis.com`, and `iam.googleapis.com` via `google_project_service`.
 
 **Assumptions:**
 - **Billing Account (`billing_account`) already exists:** A GCP Billing Account cannot be created by Terraform (it requires payment/invoice setup in the GCP Console) and is required to enable APIs and provision GKE/Load Balancers.
@@ -350,7 +350,7 @@ If you have the required GCP permissions on your personal/admin account and want
    gcloud auth application-default login
    ```
 3. **State bucket:** Either run `bootstrap/` first and set the bucket name in each `backend.tf` (making sure your user has `roles/storage.objectAdmin` on that bucket), or temporarily comment out `backend "gcs"` in `backend.tf` to use local state for a quick test. *(Note: if using local state, update `data "terraform_remote_state" "project_b"` in `projects/edge-project-a/main.tf` to `backend = "local"` with `path = "../workload-project-b/infra/terraform.tfstate"`.)*
-4. **Run Steps 1–3 above** (`terraform init && terraform apply`) using your filled-in `terraform.tfvars` files.
+4. **Run Steps 1–4 above** (`terraform init && terraform apply`) using your filled-in `terraform.tfvars` files.
 
 ### Running via GitHub Actions (CI/CD)
 Because `*.tfvars` is gitignored, a GitHub Actions workflow does not commit `terraform.tfvars`. Instead:
