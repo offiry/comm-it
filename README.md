@@ -158,9 +158,16 @@ With **`for_each`**, resources are keyed by stable strings (`["project-b"]`, `["
 - **`prevent_destroy = true`** on `google_storage_bucket.tf_state` in `bootstrap/main.tf` (the central state bucket is never ephemeral).
   - **Why `prevent_destroy` is intentionally NOT inside `modules/`:** In Terraform HCL, `prevent_destroy` **must be a literal `true` or `false`** — it cannot accept a variable (`prevent_destroy = var.is_prod` is invalid). If `prevent_destroy = true` were hardcoded inside a shared module like `modules/producer-platform`, then **no one could run `terraform destroy`** in ephemeral `dev`, `staging`, or reviewer test sandboxes without editing the shared module code first.
   - **How `dev`, `staging`, and `prod` are protected instead:**
-    - `dev` / `staging` / sandboxes: Call the shared `modules/` without `prevent_destroy` so environments can be created and torn down cleanly to save cost.
-    - `prod`: Protected at the **CI/CD & IAM layer** (via WIF, branch protection on `main`, and required manual approval gates before `apply`/`destroy`), while `prevent_destroy = true` is reserved for non-ephemeral singletons like `bootstrap/main.tf`.
-- **`ignore_changes = [node_pool, initial_node_count]`** on `google_container_cluster` because node pools are managed separately via `google_container_node_pool`.
+    - **All environments (`dev`, `staging`, `prod`)** are protected by the **CI/CD & IAM layer** (keyless WIF, PR reviews, and no manual `terraform apply` from human laptops).
+    - **`dev` / `staging` / sandboxes:** Call the shared `modules/` without `prevent_destroy` and allow automated `apply`/`destroy` in CI so ephemeral environments can be torn down cleanly to save cost.
+    - **`prod`:** Adds **stricter CI/CD gates** (branch protection on `main`, required manual approval before `apply`, and `destroy` blocked/gated in the pipeline), while `prevent_destroy = true` is reserved for non-ephemeral singletons like `bootstrap/main.tf`.
+- **`ignore_changes = [node_pool, initial_node_count]`** on `google_container_cluster`:
+  - **Why `node_pool`:** `node_pool` is a built-in attribute of `google_container_cluster` in the GCP provider schema, which we intentionally omit from the cluster block because `google_container_node_pool.primary_nodes` manages the real node pool separately:
+    - **1st `apply`:** `google_container_cluster.primary` finishes with `node_pool = []` (after `remove_default_node_pool = true`), and then `google_container_node_pool.primary_nodes` creates `primary-pool`.
+    - **2nd `plan` / `apply`:** Terraform refreshes `google_container_cluster.primary` from GCP and sees `node_pool = [primary-pool]`. Because `ignore_changes` includes `node_pool`, Terraform ignores that difference and leaves the cluster untouched.
+  - **Why `initial_node_count`:** `initial_node_count` is `ForceNew` in GCP. Two things can trigger a mismatch if it is not ignored:
+    1. **GKE itself (via `remove_default_node_pool = true`):** Because `default-pool` was deleted right after creation, a state refresh or import can see `initial_node_count` as `0` / `null` while your `.tf` still says `1`.
+    2. **A future config edit:** If another engineer later edits `initial_node_count = 1 → 3` thinking that's how you scale the cluster (instead of editing `google_container_node_pool.primary_nodes`), Terraform would otherwise **destroy and recreate the entire GKE cluster**.
 
 ---
 
@@ -357,3 +364,19 @@ Because `*.tfvars` is gitignored, a GitHub Actions workflow does not commit `ter
 1. Authenticate to GCP without JSON keys using `google-github-actions/auth` + the **WIF** pool/provider created in `bootstrap/main.tf`.
 2. Pass project IDs and environment values via **GitHub Actions Secrets/Variables** mapped to `TF_VAR_*` environment variables (e.g., `TF_VAR_project_id`, `TF_VAR_consumer_project_a_id`, `TF_VAR_state_bucket`).
 3. Because `bootstrap/main.tf` restricts the `tf_ci` WIF identity to `refs/heads/main`, `tf_ci` runs `terraform plan` / `apply` on protected `main` merges. *(If you want `terraform plan` on pull requests as well, add a second read-only WIF Service Account + provider condition for `pull_request` events.)*
+
+#### How Manual Approval Works in One Pipeline (GitHub Environments)
+```text
+[Job 1: terraform-plan] ──► (Pauses at GitHub Environment: "production") ──► [Job 2: terraform-apply]
+   Runs automatically          Reviewer inspects plan output & clicks           Runs only after
+   and prints the diff         "Approve and deploy" (or "Reject")               approval is clicked
+```
+
+- **In your GitHub Actions workflow YAML:**
+  - **Job 1 (`plan`):** Runs `terraform plan` and prints what will be created, changed, or destroyed.
+  - **Job 2 (`apply`):** Sets `needs: plan` and `environment: production`.
+- **In GitHub Repo Settings → Environments → `production`:**
+  - Enable **Required Reviewers** (e.g., Platform Lead / Senior SRE). This is a **deployment gate** during the live pipeline run (separate from the PR code review).
+  - When the pipeline reaches Job 2, GitHub automatically pauses the run and shows a **"Review deployments"** button. A reviewer checks the `plan` output from Job 1 and clicks **Approve and deploy** — only then does `terraform apply` run.
+- **For `dev` / `staging`:**
+  - They can use the exact same pipeline, just targeting `environment: dev` (which has **no** Required Reviewers, so `apply` runs immediately without pausing).
