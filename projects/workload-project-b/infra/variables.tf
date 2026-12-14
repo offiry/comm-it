@@ -57,9 +57,9 @@ variable "outbound_psc_targets" {
 }
 
 variable "enable_private_endpoint" {
-  description = "Set true in production so GKE control plane has no public IP (requires VPN or self-hosted runner inside VPC B)."
+  description = "Secure default (true): GKE control plane has no public IP (requires VPN or self-hosted runner inside VPC B). Set false with authorized_networks for laptop/demo access."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "authorized_networks" {

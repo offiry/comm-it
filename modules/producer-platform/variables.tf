@@ -87,9 +87,9 @@ variable "master_ipv4_cidr_block" {
 }
 
 variable "enable_private_endpoint" {
-  description = "Set true in production so the GKE control plane has no public IP (requires VPN/private runner)."
+  description = "Secure default (true): GKE control plane has no public IP (requires VPN/private runner). Set false with authorized_networks for public-IP admin access."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "authorized_networks" {

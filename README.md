@@ -349,7 +349,7 @@ If you have the required GCP permissions on your personal/admin account and want
    gcloud auth login
    gcloud auth application-default login
    ```
-3. **State bucket:** Either run `bootstrap/` first and set the bucket name in each `backend.tf` (making sure your user has `roles/storage.objectAdmin` on that bucket), or temporarily comment out `backend "gcs"` in `backend.tf` to use local state for a quick test. *(Note: if using local state, update `data "terraform_remote_state" "project_b"` in `projects/edge-project-a/main.tf` to `backend = "local"` with `path = "../workload-project-b/terraform.tfstate"`.)*
+3. **State bucket:** Either run `bootstrap/` first and set the bucket name in each `backend.tf` (making sure your user has `roles/storage.objectAdmin` on that bucket), or temporarily comment out `backend "gcs"` in `backend.tf` to use local state for a quick test. *(Note: if using local state, update `data "terraform_remote_state" "project_b"` in `projects/edge-project-a/main.tf` to `backend = "local"` with `path = "../workload-project-b/infra/terraform.tfstate"`.)*
 4. **Run Steps 1–3 above** (`terraform init && terraform apply`) using your filled-in `terraform.tfvars` files.
 
 ### Running via GitHub Actions (CI/CD)

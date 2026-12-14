@@ -123,11 +123,13 @@ resource "google_storage_bucket_iam_member" "ci_state_admin" {
 locals {
   ci_infra_roles = toset([
     "roles/resourcemanager.projectCreator",
+    "roles/resourcemanager.projectIamAdmin",
     "roles/serviceusage.serviceUsageAdmin",
     "roles/compute.networkAdmin",
     "roles/compute.securityAdmin",
     "roles/compute.loadBalancerAdmin",
     "roles/container.admin",
+    "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
   ])
 }
