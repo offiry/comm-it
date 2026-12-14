@@ -89,7 +89,13 @@ variable "cloud_armor_rules" {
 }
 
 variable "tls_common_name" {
-  description = "Common Name (CN) for the self-signed External LB TLS certificate."
+  description = "Common Name (CN) for the self-signed External LB TLS certificate (SANs are populated from psc_backends hosts)."
   type        = string
-  default     = "edge.example.com"
+  default     = "b.example.com"
+}
+
+variable "allowed_source_ip_ranges" {
+  description = "Source IP CIDRs allowed by Cloud Armor (defaults to ['*'] for public WAF; set to corporate/Zscaler CIDRs to restrict)."
+  type        = list(string)
+  default     = ["*"]
 }

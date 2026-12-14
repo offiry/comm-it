@@ -129,12 +129,32 @@ resource "kubernetes_deployment" "flask_app" {
           image   = "python:3.12-slim"
           command = ["/bin/sh", "-c"]
           args = [
-            "pip install --no-cache-dir flask gunicorn && gunicorn --bind 0.0.0.0:8443 --certfile=/certs/tls.crt --keyfile=/certs/tls.key app:app"
+            "pip install --no-cache-dir flask==3.1.0 gunicorn==23.0.0 && gunicorn --bind 0.0.0.0:8443 --certfile=/certs/tls.crt --keyfile=/certs/tls.key app:app"
           ]
           working_dir = "/app"
 
           port {
             container_port = 8443
+          }
+
+          readiness_probe {
+            http_get {
+              path   = "/healthz"
+              port   = 8443
+              scheme = "HTTPS"
+            }
+            initial_delay_seconds = 15
+            period_seconds        = 10
+          }
+
+          liveness_probe {
+            http_get {
+              path   = "/healthz"
+              port   = 8443
+              scheme = "HTTPS"
+            }
+            initial_delay_seconds = 25
+            period_seconds        = 15
           }
 
           volume_mount {

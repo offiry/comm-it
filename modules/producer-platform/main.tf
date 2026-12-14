@@ -132,7 +132,7 @@ resource "google_container_cluster" "primary" {
 
   private_cluster_config {
     enable_private_nodes    = true
-    enable_private_endpoint = false
+    enable_private_endpoint = var.enable_private_endpoint
     master_ipv4_cidr_block  = var.master_ipv4_cidr_block
   }
 
@@ -175,6 +175,7 @@ resource "google_compute_region_health_check" "ilb_https" {
 
   https_health_check {
     port         = 443
+    host         = var.ilb_tls_common_name
     request_path = "/healthz"
   }
 }
@@ -257,6 +258,8 @@ resource "google_compute_forwarding_rule" "ilb" {
   region                = var.region
   ip_protocol           = "TCP"
   load_balancing_scheme = "INTERNAL_MANAGED"
+  # Required when a Global External LB connects to a Regional Internal LB over PSC
+  allow_global_access   = true
   port_range            = "443"
   target                = google_compute_region_target_https_proxy.ilb.id
   network               = google_compute_network.vpc.id

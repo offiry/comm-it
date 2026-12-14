@@ -3,7 +3,7 @@ data "terraform_remote_state" "project_b" {
   backend = "gcs"
   config = {
     bucket = var.state_bucket
-    prefix = "projects/workload-project-b"
+    prefix = "projects/workload-project-b/infra"
   }
 }
 

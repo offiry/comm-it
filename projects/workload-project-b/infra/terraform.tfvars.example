@@ -5,3 +5,9 @@ folder_id             = "123456789012"
 consumer_project_a_id = "my-gcp-project-a"
 region                = "us-central1"
 ingress_host          = "b.example.com"
+authorized_networks = [
+  {
+    cidr_block   = "203.0.113.10/32" # Replace with your admin/CI public IP
+    display_name = "admin-ip"
+  }
+]

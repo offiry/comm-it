@@ -38,6 +38,12 @@ External User
 > 1. `REGIONAL_MANAGED_PROXY` (`proxy_only_subnet`): Required by GCP's Regional Internal Application Load Balancer (`INTERNAL_MANAGED`) to host its Envoy proxies.
 > 2. `PRIVATE_SERVICE_CONNECT` (`psc_nat_subnet`): Required by `google_compute_service_attachment` to perform source NAT for incoming consumer traffic.
 
+### Why Both Sides Have a PSC Resource in Terraform (One Diagram Box = Two Halves)
+Although the diagram shows a single **Private Service Connect** box between Project A and Project B, in GCP/Terraform that single connection consists of **two paired halves**:
+1. **Producer half (Project B):** `google_compute_service_attachment` (`modules/producer-platform/main.tf`) publishes VPC B's Internal HTTPS Load Balancer.
+2. **Consumer half (Project A):** `google_compute_region_network_endpoint_group` with `network_endpoint_type = "PRIVATE_SERVICE_CONNECT"` (`modules/edge-ingress/main.tf`) connects Project A's External HTTPS Load Balancer to Project B's Service Attachment URI.
+*(The optional `outbound_psc_targets` block in `modules/producer-platform/main.tf` defaults to `{}` and creates nothing unless Mutual PSC between workload projects is enabled.)*
+
 ### Why Project A Creates a NEG in Terraform, While Project B (and Future Producers) Do Not
 - **Project A (`PRIVATE_SERVICE_CONNECT` NEG — Terraform-managed):** Project A has no GKE cluster. Terraform directly creates `google_compute_region_network_endpoint_group.psc_neg` in `modules/edge-ingress/main.tf` because it points to a static **PSC Service Attachment URI** in a producer project.
 - **Project B+ (`GCE_VM_IP_PORT` Standalone NEG — GKE-managed):** Producer projects **do not** create a NEG resource in Terraform. Instead, `modules/k8s-https-workload/main.tf` sets the `cloud.google.com/neg: '{"exposed_ports": {"443": {}}}'` annotation on the `ingress-nginx` Service. **GKE's NEG controller** automatically creates the zonal NEG(s) and continuously syncs ephemeral NGINX Pod IPs as pods scale or restart — something Terraform should never manage manually. The resulting NEG self-link(s) are then passed via `var.gke_neg_ids` to attach to the Internal HTTPS LB.
@@ -68,9 +74,11 @@ VPC B allows Project A to call it through **3 layers of explicit permission** in
 │   ├── edge-ingress/               # Project A: VPC A, Cloud Armor, PSC NEGs, External HTTPS LB
 │   ├── producer-platform/          # Project B+: VPC, Subnets, GKE, ILB HTTPS, PSC Attachment, Mutual PSC
 │   └── k8s-https-workload/         # Terraform-only K8s: Helm NGINX Ingress, TLS Secrets, Flask HTTPS app
-└── projects/                       # Live project deployments (1 isolated state per project)
-    ├── workload-project-b/         # Producer B (must be applied before Project A's PSC NEG)
-    └── edge-project-a/             # Consumer / Edge (reads producer outputs via remote state)
+└── projects/                       # Live project deployments (isolated state per stack)
+    ├── workload-project-b/
+    │   ├── infra/                  # Producer B GCP infra: Project, VPC, GKE, ILB HTTPS, PSC Attachment
+    │   └── k8s/                    # Producer B K8s workloads (reads infra/ remote state)
+    └── edge-project-a/             # Consumer / Edge (reads producer infra/ outputs via remote state)
 ```
 
 ### Why `modules/` + `projects/` instead of numbered folders (`01-`, `02-`, `03-`)?
@@ -86,18 +94,24 @@ This repository was designed from day one with **future projects (C, D, E...)** 
 ## 3. State Separation & Protection (GCS + WIF)
 
 ### State Separation per Project
-Each directory under `projects/` has its own `backend.tf` pointing to a central GCS bucket with a unique `prefix`:
-- `projects/workload-project-b`
+Each stack under `projects/` has its own `backend.tf` pointing to a central GCS bucket with a unique `prefix`:
+- `projects/workload-project-b/infra`
+- `projects/workload-project-b/k8s`
 - `projects/edge-project-a`
+
+### Why Split Producer Projects into `infra/` and `k8s/`?
+1. **Fixes the Terraform Provider Chicken-and-Egg Error:** Terraform configures `provider "kubernetes"` and `provider "helm"` *before* creating any resources. If `infra` and `k8s` share one state, `providers.tf` tries to read `gke_endpoint` and `gke_ca_certificate` from a GKE cluster that does not exist yet. Splitting them lets `infra/` create GKE first so `k8s/` reads **already-known** values from `terraform_remote_state` at plan time.
+2. **Different Change Cadence & Blast Radius:** `infra/` (VPC, GKE, Load Balancers, PSC) changes rarely and is high-risk, while `k8s/` (Flask app, Ingress, TLS secrets) changes often. Separate states mean an app deploy can never accidentally touch VPCs or PSC.
+3. **Cleaner RBAC / Team Ownership:** Platform teams can own `infra/` (GCP IAM) while app teams deploy to `k8s/` (Kubernetes RBAC) without needing GCP Project/VPC permissions.
 
 **Benefits:** Smaller blast radius, independent state locking (Project C's `apply` never blocks Project B), and faster `terraform plan`.
 
 ### State Bucket Hardening & Workload Identity Federation (WIF)
-In `bootstrap/main.tf`, the GCS state bucket is protected so **only the CI/CD workflow can modify state**:
-- **Keyless CI/CD via WIF:** A `google_iam_workload_identity_pool` + OIDC provider for GitHub Actions binds `attribute.repository` strictly to this repo (`google_service_account.tf_ci`). No long-lived JSON service account keys exist.
-- **Least-Privilege IAM:**
-  - `roles/storage.objectAdmin` is granted **only** to the CI/CD Service Account (`tf_ci`).
-  - Human engineers only receive `roles/storage.objectViewer` (read-only) — preventing manual `terraform apply` from laptops.
+In `bootstrap/main.tf`, the GCS state bucket is protected so **only the CI/CD workflow on the protected branch can read/modify state**:
+- **Keyless CI/CD via WIF:** A `google_iam_workload_identity_pool` + OIDC provider for GitHub Actions restricts `attribute_condition` to both `var.github_repository` **and** `var.allowed_branch_ref` (default `refs/heads/main`). No long-lived JSON service account keys exist.
+- **Least-Privilege IAM (Why No Broad Human State Reader Group):**
+  - `roles/storage.objectAdmin` on the state bucket is granted **only** to the CI/CD Service Account (`tf_ci`), along with optional folder/billing bindings (`projectCreator`, `owner`, `billing.user`) when `folder_id` / `billing_account` are provided.
+  - Broad human `storage.objectViewer` access is intentionally **not** granted, because Terraform state stores `tls_private_key` values in plaintext (`sensitive = true` hides CLI output, not state). In production, replace `tls_private_key` with Google-managed SSL certificates / `cert-manager` / Secret Manager.
 - **Bucket Safeguards:**
   - `uniform_bucket_level_access = true` & `public_access_prevention = "enforced"`
   - `versioning { enabled = true }` (recovers previous `.tfstate` revisions)
@@ -130,7 +144,11 @@ With **`for_each`**, resources are keyed by stable strings (`["project-b"]`, `["
 
 ### Where `lifecycle` Blocks Are Used
 - **`create_before_destroy = true`** on `google_compute_backend_service`, `google_compute_region_network_endpoint_group`, `google_compute_ssl_certificate`, and `google_compute_region_ssl_certificate`: GCP rejects deleting a backend service, NEG, or SSL cert while a URL Map or HTTPS Proxy still references it. `create_before_destroy` creates the replacement, swaps the reference, and then deletes the old resource with zero downtime.
-- **`prevent_destroy = true`** on `google_storage_bucket.tf_state` in `bootstrap/main.tf`.
+- **`prevent_destroy = true`** on `google_storage_bucket.tf_state` in `bootstrap/main.tf` (the central state bucket is never ephemeral).
+  - **Why `prevent_destroy` is intentionally NOT inside `modules/`:** In Terraform HCL, `prevent_destroy` **must be a literal `true` or `false`** — it cannot accept a variable (`prevent_destroy = var.is_prod` is invalid). If `prevent_destroy = true` were hardcoded inside a shared module like `modules/producer-platform`, then **no one could run `terraform destroy`** in ephemeral `dev`, `staging`, or reviewer test sandboxes without editing the shared module code first.
+  - **How `dev`, `staging`, and `prod` are protected instead:**
+    - `dev` / `staging` / sandboxes: Call the shared `modules/` without `prevent_destroy` so environments can be created and torn down cleanly to save cost.
+    - `prod`: Protected at the **CI/CD & IAM layer** (via WIF, branch protection on `main`, and required manual approval gates before `apply`/`destroy`), while `prevent_destroy = true` is reserved for non-ephemeral singletons like `bootstrap/main.tf`.
 - **`ignore_changes = [node_pool, initial_node_count]`** on `google_container_cluster` because node pools are managed separately via `google_container_node_pool`.
 
 ---
@@ -272,37 +290,45 @@ By default (`create_project = true`, `enable_apis = true`), Terraform creates **
    cd bootstrap
    terraform init && terraform apply
    ```
-2. **Deploy Producer (Project B)** — update `backend.tf` with your state bucket name, then create `terraform.tfvars` from the example (filling in `project_id` and `consumer_project_a_id`):
+2. **Deploy Producer Infra (Project B — `infra/`):** Update `backend.tf` with your state bucket name, then create `terraform.tfvars` from the example (filling in `project_id`, `billing_account`, `folder_id`/`org_id`, and `consumer_project_a_id`):
    ```bash
-   cd projects/workload-project-b
+   cd projects/workload-project-b/infra
+   cp terraform.tfvars.example terraform.tfvars
+   terraform init && terraform apply
+   ```
+3. **Deploy Producer K8s Workloads (Project B — `k8s/`):** Reads the GKE endpoint/CA from `infra/` remote state and deploys `ingress-nginx` + the Flask HTTPS app:
+   ```bash
+   cd ../k8s
    cp terraform.tfvars.example terraform.tfvars
    terraform init && terraform apply
    ```
    A **self-link** is Google Cloud's full resource URL for a NEG (it identifies the NEG itself — not the individual pod IPs inside it). Because `modules/k8s-https-workload/main.tf` annotates `ingress-nginx` with `cloud.google.com/neg`, GKE creates the NEG(s) automatically (usually one per zone).
 
-   After the first `terraform apply`, list the GKE-created NEGs:
+   After `k8s/` finishes applying, list the GKE-created NEGs:
    ```bash
    gcloud compute network-endpoint-groups list \
      --project=<PROJECT_B_ID> \
      --format="table(name,zone,selfLink)"
    ```
-   Copy every `selfLink` value GKE created for the ingress into `projects/workload-project-b/terraform.tfvars`:
+   Copy every `selfLink` value GKE created for the ingress into `projects/workload-project-b/infra/terraform.tfvars`:
    ```hcl
    gke_neg_ids = [
      "https://www.googleapis.com/compute/v1/projects/<PROJECT_B_ID>/zones/us-central1-a/networkEndpointGroups/k8s1-...",
      "https://www.googleapis.com/compute/v1/projects/<PROJECT_B_ID>/zones/us-central1-b/networkEndpointGroups/k8s1-...",
    ]
    ```
-   Then run `terraform apply` again from `projects/workload-project-b` to attach the NEG(s) to the Internal HTTPS Load Balancer:
+   Then re-run `terraform apply` from `projects/workload-project-b/infra` to attach the NEG(s) to the Internal HTTPS Load Balancer:
    ```bash
+   cd ../infra
    terraform apply
    ```
-3. **Deploy Edge (Project A)** — update `backend.tf` with your state bucket name, then create `terraform.tfvars` from the example:
+4. **Deploy Edge (Project A)** — update `backend.tf` with your state bucket name, then create `terraform.tfvars` from the example:
    ```bash
    cd projects/edge-project-a
    cp terraform.tfvars.example terraform.tfvars
    terraform init && terraform apply
    ```
+   *(Note on `ACCEPT_MANUAL`: Because Project A's ID is already included in Project B's `consumer_accept_lists`, GCP accepts Project A's PSC connection automatically. You can verify the connection status is `ACCEPTED` with `gcloud compute service-attachments describe psc-sa-project-b --region=<REGION> --project=<PROJECT_B_ID>`.)*
 
 ### Running Locally from Your PC (If You Have Privileges)
 If you have the required GCP permissions on your personal/admin account and want to run everything directly from your machine:

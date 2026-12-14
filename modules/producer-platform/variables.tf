@@ -86,18 +86,19 @@ variable "master_ipv4_cidr_block" {
   default     = "172.16.0.0/28"
 }
 
+variable "enable_private_endpoint" {
+  description = "Set true in production so the GKE control plane has no public IP (requires VPN/private runner)."
+  type        = bool
+  default     = false
+}
+
 variable "authorized_networks" {
-  description = "CIDR blocks allowed to reach the GKE control plane."
+  description = "CIDR blocks allowed to reach the GKE control plane. Empty by default (deny public); supply your admin/CI CIDRs."
   type = list(object({
     cidr_block   = string
     display_name = string
   }))
-  default = [
-    {
-      cidr_block   = "0.0.0.0/0"
-      display_name = "demo-all-restrict-in-prod"
-    }
-  ]
+  default = []
 }
 
 variable "allowed_consumers" {

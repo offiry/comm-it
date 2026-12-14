@@ -24,9 +24,22 @@ variable "github_repository" {
   type        = string
 }
 
-variable "readonly_group_email" {
-  description = "Google Group email for engineers who get read-only access to Terraform state."
+variable "allowed_branch_ref" {
+  description = "Git ref allowed to assume the Terraform CI/CD service account (protected branch)."
   type        = string
+  default     = "refs/heads/main"
+}
+
+variable "folder_id" {
+  description = "Optional GCP Folder ID where the CI service account is granted project/infra creator roles."
+  type        = string
+  default     = null
+}
+
+variable "billing_account" {
+  description = "Optional GCP Billing Account ID where the CI service account is granted roles/billing.user."
+  type        = string
+  default     = null
 }
 
 provider "google" {
@@ -83,8 +96,8 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.ref"        = "assertion.ref"
   }
 
-  # Restrict OIDC tokens strictly to this repository
-  attribute_condition = "assertion.repository == '${var.github_repository}'"
+  # Restrict OIDC tokens strictly to this repository AND protected branch
+  attribute_condition = "assertion.repository == '${var.github_repository}' && assertion.ref == '${var.allowed_branch_ref}'"
 }
 
 resource "google_service_account_iam_member" "wif_bind" {
@@ -93,16 +106,31 @@ resource "google_service_account_iam_member" "wif_bind" {
   member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository/${var.github_repository}"
 }
 
-# Only the CI/CD Service Account can write/lock state
+# Only the CI/CD Service Account can read/write/lock state (state may contain sensitive values)
 resource "google_storage_bucket_iam_member" "ci_state_admin" {
   bucket = google_storage_bucket.tf_state.name
   role   = "roles/storage.objectAdmin"
   member = "serviceAccount:${google_service_account.tf_ci.email}"
 }
 
-# Human engineers get read-only state visibility (no manual apply/overwrite)
-resource "google_storage_bucket_iam_member" "human_state_viewer" {
-  bucket = google_storage_bucket.tf_state.name
-  role   = "roles/storage.objectViewer"
-  member = "group:${var.readonly_group_email}"
+# Optional: Grant CI/CD Service Account project & infra permissions on the target folder + billing account
+resource "google_folder_iam_member" "ci_project_creator" {
+  count  = var.folder_id != null ? 1 : 0
+  folder = "folders/${var.folder_id}"
+  role   = "roles/resourcemanager.projectCreator"
+  member = "serviceAccount:${google_service_account.tf_ci.email}"
+}
+
+resource "google_folder_iam_member" "ci_folder_owner" {
+  count  = var.folder_id != null ? 1 : 0
+  folder = "folders/${var.folder_id}"
+  role   = "roles/owner"
+  member = "serviceAccount:${google_service_account.tf_ci.email}"
+}
+
+resource "google_billing_account_iam_member" "ci_billing_user" {
+  count              = var.billing_account != null ? 1 : 0
+  billing_account_id = var.billing_account
+  role               = "roles/billing.user"
+  member             = "serviceAccount:${google_service_account.tf_ci.email}"
 }

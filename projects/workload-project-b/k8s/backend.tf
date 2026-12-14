@@ -4,6 +4,6 @@ terraform {
   backend "gcs" {
     # Replace with your bootstrapped GCS state bucket
     bucket = "CHANGE_ME_TF_STATE_BUCKET"
-    prefix = "projects/workload-project-b"
+    prefix = "projects/workload-project-b/k8s"
   }
 }

@@ -65,8 +65,21 @@ resource "google_compute_security_policy" "cloud_armor" {
 
   rule {
     action      = "allow"
+    priority    = 2147483646
+    description = "Allow configured source IP ranges (defaults to * for public WAF)"
+
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config {
+        src_ip_ranges = var.allowed_source_ip_ranges
+      }
+    }
+  }
+
+  rule {
+    action      = "deny(403)"
     priority    = 2147483647
-    description = "Default allow rule"
+    description = "Default deny rule when allowed_source_ip_ranges is restricted"
 
     match {
       versioned_expr = "SRC_IPS_V1"
@@ -130,6 +143,11 @@ resource "tls_self_signed_cert" "edge" {
     common_name  = var.tls_common_name
     organization = "Edge Ingress Demo"
   }
+
+  dns_names = distinct(concat(
+    [var.tls_common_name],
+    flatten([for b in values(var.psc_backends) : b.hosts])
+  ))
 
   validity_period_hours = 8760
 
