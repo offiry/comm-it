@@ -56,6 +56,12 @@ variable "outbound_psc_targets" {
   default     = {}
 }
 
+variable "enable_private_endpoint" {
+  description = "Set true in production so GKE control plane has no public IP (requires VPN or self-hosted runner inside VPC B)."
+  type        = bool
+  default     = false
+}
+
 variable "authorized_networks" {
   description = "CIDR blocks allowed to reach the GKE control plane (e.g. your IP/32 or CI runner CIDR)."
   type = list(object({

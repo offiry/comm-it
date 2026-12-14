@@ -18,6 +18,7 @@ resource "google_project_service" "apis" {
   for_each = var.enable_apis ? toset([
     "compute.googleapis.com",
     "container.googleapis.com",
+    "iam.googleapis.com",
   ]) : toset([])
   project            = local.project_id
   service            = each.value
@@ -151,6 +152,21 @@ resource "google_container_cluster" "primary" {
   }
 }
 
+# Dedicated minimally privileged Service Account for GKE nodes
+resource "google_service_account" "gke_nodes" {
+  project      = local.project_id
+  account_id   = "gke-nodes-${var.project_name}"
+  display_name = "GKE Nodes Service Account (${var.project_name})"
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_project_iam_member" "gke_nodes_min" {
+  project = local.project_id
+  role    = "roles/container.defaultNodeServiceAccount"
+  member  = "serviceAccount:${google_service_account.gke_nodes.email}"
+}
+
 resource "google_container_node_pool" "primary_nodes" {
   project    = local.project_id
   name       = "primary-pool"
@@ -159,10 +175,13 @@ resource "google_container_node_pool" "primary_nodes" {
   node_count = 1
 
   node_config {
-    machine_type = "e2-medium"
-    tags         = ["gke-private-node"]
-    oauth_scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+    machine_type    = "e2-medium"
+    service_account = google_service_account.gke_nodes.email
+    tags            = ["gke-private-node"]
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
   }
+
+  depends_on = [google_project_iam_member.gke_nodes_min]
 }
 
 # -----------------------------------------------------------------------------
@@ -178,6 +197,8 @@ resource "google_compute_region_health_check" "ilb_https" {
     host         = var.ilb_tls_common_name
     request_path = "/healthz"
   }
+
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_compute_region_backend_service" "ilb" {
@@ -238,6 +259,8 @@ resource "google_compute_region_ssl_certificate" "ilb" {
   name_prefix = "ilb-https-cert-"
   private_key = tls_private_key.ilb.private_key_pem
   certificate = tls_self_signed_cert.ilb.cert_pem
+
+  depends_on = [google_project_service.apis]
 
   lifecycle {
     create_before_destroy = true

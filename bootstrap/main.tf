@@ -31,7 +31,13 @@ variable "allowed_branch_ref" {
 }
 
 variable "folder_id" {
-  description = "Optional GCP Folder ID where the CI service account is granted project/infra creator roles."
+  description = "Optional GCP Folder ID where the CI service account is granted least-privilege project/infra roles."
+  type        = string
+  default     = null
+}
+
+variable "org_id" {
+  description = "Optional GCP Organization ID (used when creating projects directly under the Org without a folder_id)."
   type        = string
   default     = null
 }
@@ -113,18 +119,30 @@ resource "google_storage_bucket_iam_member" "ci_state_admin" {
   member = "serviceAccount:${google_service_account.tf_ci.email}"
 }
 
-# Optional: Grant CI/CD Service Account project & infra permissions on the target folder + billing account
-resource "google_folder_iam_member" "ci_project_creator" {
-  count  = var.folder_id != null ? 1 : 0
-  folder = "folders/${var.folder_id}"
-  role   = "roles/resourcemanager.projectCreator"
-  member = "serviceAccount:${google_service_account.tf_ci.email}"
+# Optional: Least-privilege IAM roles for the CI/CD Service Account (no roles/owner)
+locals {
+  ci_infra_roles = toset([
+    "roles/resourcemanager.projectCreator",
+    "roles/serviceusage.serviceUsageAdmin",
+    "roles/compute.networkAdmin",
+    "roles/compute.securityAdmin",
+    "roles/compute.loadBalancerAdmin",
+    "roles/container.admin",
+    "roles/iam.serviceAccountUser",
+  ])
 }
 
-resource "google_folder_iam_member" "ci_folder_owner" {
-  count  = var.folder_id != null ? 1 : 0
-  folder = "folders/${var.folder_id}"
-  role   = "roles/owner"
+resource "google_folder_iam_member" "ci_folder_roles" {
+  for_each = var.folder_id != null ? local.ci_infra_roles : toset([])
+  folder   = "folders/${var.folder_id}"
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.tf_ci.email}"
+}
+
+resource "google_organization_iam_member" "ci_org_project_creator" {
+  count  = var.org_id != null && var.folder_id == null ? 1 : 0
+  org_id = var.org_id
+  role   = "roles/resourcemanager.projectCreator"
   member = "serviceAccount:${google_service_account.tf_ci.email}"
 }
 

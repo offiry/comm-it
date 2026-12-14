@@ -48,6 +48,8 @@ resource "google_compute_security_policy" "cloud_armor" {
   name        = "edge-cloud-armor-policy"
   description = "WAF policy protecting the Global External HTTPS Load Balancer"
 
+  depends_on = [google_project_service.apis]
+
   dynamic "rule" {
     for_each = var.cloud_armor_rules
     content {
@@ -164,6 +166,8 @@ resource "google_compute_ssl_certificate" "edge" {
   private_key = tls_private_key.edge.private_key_pem
   certificate = tls_self_signed_cert.edge.cert_pem
 
+  depends_on = [google_project_service.apis]
+
   lifecycle {
     create_before_destroy = true
   }
@@ -201,6 +205,8 @@ resource "google_compute_target_https_proxy" "https_lb" {
 resource "google_compute_global_address" "lb_ip" {
   project = local.project_id
   name    = "edge-https-lb-ip"
+
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_compute_global_forwarding_rule" "https_lb" {

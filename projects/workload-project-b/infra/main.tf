@@ -13,8 +13,9 @@ module "producer_platform" {
     (var.consumer_project_a_id) = 10
   }
 
-  gke_neg_ids          = var.gke_neg_ids
-  outbound_psc_targets = var.outbound_psc_targets
-  authorized_networks  = var.authorized_networks
-  ilb_tls_common_name  = var.ingress_host
+  gke_neg_ids             = var.gke_neg_ids
+  outbound_psc_targets    = var.outbound_psc_targets
+  enable_private_endpoint = var.enable_private_endpoint
+  authorized_networks     = var.authorized_networks
+  ilb_tls_common_name     = var.ingress_host
 }

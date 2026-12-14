@@ -16,9 +16,10 @@ module "edge_ingress" {
   create_project      = var.create_project
   billing_account     = var.billing_account
   org_id              = var.org_id
-  folder_id           = var.folder_id
-  region              = var.region
-  default_backend_key = "project-b"
+  folder_id                = var.folder_id
+  region                   = var.region
+  allowed_source_ip_ranges = var.allowed_source_ip_ranges
+  default_backend_key      = "project-b"
 
   psc_backends = {
     project-b = {

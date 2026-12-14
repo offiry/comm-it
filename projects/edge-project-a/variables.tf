@@ -37,3 +37,9 @@ variable "state_bucket" {
   description = "GCS bucket storing Terraform remote state for producer projects."
   type        = string
 }
+
+variable "allowed_source_ip_ranges" {
+  description = "Source IP CIDRs allowed by Cloud Armor (defaults to ['*'] for public WAF; pass Zscaler/corporate CIDRs to restrict)."
+  type        = list(string)
+  default     = ["*"]
+}

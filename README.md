@@ -64,6 +64,17 @@ VPC B allows Project A to call it through **3 layers of explicit permission** in
 
 > **Key detail:** VPC B's firewall **never** needs to allow Project A's IP range (`10.10.0.0/24`), because GKE pods only ever see traffic coming from VPC B's own Internal LB Envoy proxies (`10.20.16.x`).
 
+### Edge Security: Cloud Armor WAF & Optional IP Allowlisting (Zscaler / VPN)
+Unlike a L3/L4 VPC firewall (which only checks IPs and ports), **Cloud Armor** is a **Layer 7 Web Application Firewall (WAF)** attached to Project A's External HTTPS Load Balancer (`modules/edge-ingress/main.tf`). It inspects decrypted HTTP/HTTPS requests and drops malicious traffic at the edge before it ever crosses PSC into Project B:
+- **Priority `1000` & `1001` (OWASP WAF Rules):** Preconfigured rules blocking **SQL Injection (`sqli-v33-stable`)** and **Cross-Site Scripting (`xss-v33-stable`)** attacks (`403`).
+- **Priority `2147483646` (Optional IP Allowlist):** Allows `var.allowed_source_ip_ranges` (configured in `projects/edge-project-a/variables.tf`). By default this is `["*"]` (public internet access after WAF inspection, matching the external user in the diagram). To restrict access exclusively to corporate VPN / Zscaler egress IPs, override `allowed_source_ip_ranges = ["<CIDR>"]`.
+- **Priority `2147483647` (Default Deny):** `deny(403)` for any source IP not matched by `allowed_source_ip_ranges`.
+
+### GKE Node Security: Dedicated Service Account (Least Privilege)
+GKE nodes are Compute Engine VMs that need a GCP Service Account to push logs/metrics to Cloud Logging & Monitoring, pull container images, and register with the control plane.
+- **Why not the default Compute Engine SA?** If `service_account` is omitted, GKE attaches the default Compute Engine Service Account, which carries `roles/editor` (near-admin access across the entire project). Any compromised pod querying the node metadata server could inherit those permissions.
+- **What we do instead (`modules/producer-platform/main.tf`):** Create a dedicated `google_service_account.gke_nodes` bound only to `roles/container.defaultNodeServiceAccount` (minimum permissions for node telemetry and image pulls).
+
 ---
 
 ## 2. Folder Structure & Why It Is Divided This Way
@@ -345,4 +356,4 @@ If you have the required GCP permissions on your personal/admin account and want
 Because `*.tfvars` is gitignored, a GitHub Actions workflow does not commit `terraform.tfvars`. Instead:
 1. Authenticate to GCP without JSON keys using `google-github-actions/auth` + the **WIF** pool/provider created in `bootstrap/main.tf`.
 2. Pass project IDs and environment values via **GitHub Actions Secrets/Variables** mapped to `TF_VAR_*` environment variables (e.g., `TF_VAR_project_id`, `TF_VAR_consumer_project_a_id`, `TF_VAR_state_bucket`).
-3. Run `terraform plan` on pull requests and `terraform apply` only on protected `main` merges.
+3. Because `bootstrap/main.tf` restricts the `tf_ci` WIF identity to `refs/heads/main`, `tf_ci` runs `terraform plan` / `apply` on protected `main` merges. *(If you want `terraform plan` on pull requests as well, add a second read-only WIF Service Account + provider condition for `pull_request` events.)*
