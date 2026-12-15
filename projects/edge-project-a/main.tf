@@ -19,6 +19,7 @@ module "edge_ingress" {
   folder_id                = var.folder_id
   region                   = var.region
   allowed_source_ip_ranges = var.allowed_source_ip_ranges
+  block_unknown_hosts      = var.block_unknown_hosts
   default_backend_key      = "project-b"
   # Frontend certificate CN; read from Project B so both sides use one hostname
   tls_common_name = data.terraform_remote_state.project_b.outputs.ilb_tls_common_name

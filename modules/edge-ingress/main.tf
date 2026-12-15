@@ -136,15 +136,20 @@ resource "google_compute_security_policy" "cloud_armor" {
     }
   }
 
-  rule {
-    action      = "allow"
-    priority    = 2147483646
-    description = "Allow configured source IP ranges (defaults to * for public WAF)"
+  # Cloud Armor accepts at most 10 IP ranges per rule, so longer allowlists
+  # (e.g. Zscaler egress ranges) are split into several allow rules.
+  dynamic "rule" {
+    for_each = chunklist(var.allowed_source_ip_ranges, 10)
+    content {
+      action      = "allow"
+      priority    = 2147483646 - rule.key
+      description = "Allow configured source IP ranges, part ${rule.key + 1} (defaults to * for public WAF)"
 
-    match {
-      versioned_expr = "SRC_IPS_V1"
-      config {
-        src_ip_ranges = var.allowed_source_ip_ranges
+      match {
+        versioned_expr = "SRC_IPS_V1"
+        config {
+          src_ip_ranges = rule.value
+        }
       }
     }
   }
@@ -169,8 +174,11 @@ resource "google_compute_security_policy" "cloud_armor" {
 resource "google_compute_region_network_endpoint_group" "psc_neg" {
   for_each = var.psc_backends
 
-  project               = local.project_id
-  name                  = "psc-neg-${each.key}"
+  project = local.project_id
+  # The suffix changes whenever the target service attachment changes (the
+  # only usual reason this NEG is replaced), so create_before_destroy can create
+  # the new NEG next to the old one instead of failing on a duplicate name.
+  name                  = "psc-neg-${each.key}-${substr(sha1(each.value.service_attachment), 0, 8)}"
   region                = var.region
   network_endpoint_type = "PRIVATE_SERVICE_CONNECT"
   psc_target_service    = each.value.service_attachment

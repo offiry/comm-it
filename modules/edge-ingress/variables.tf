@@ -101,6 +101,11 @@ variable "allowed_source_ip_ranges" {
   description = "Source IP CIDRs allowed by Cloud Armor (defaults to ['*'] for public WAF; set to corporate/Zscaler CIDRs to restrict)."
   type        = list(string)
   default     = ["*"]
+
+  validation {
+    condition     = length(var.allowed_source_ip_ranges) > 0 && length(var.allowed_source_ip_ranges) <= 100
+    error_message = "allowed_source_ip_ranges needs 1 to 100 entries (split into Cloud Armor rules of 10 ranges each)."
+  }
 }
 
 variable "block_unknown_hosts" {

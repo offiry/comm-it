@@ -505,7 +505,7 @@ resource "google_compute_service_attachment" "this" {
 # -----------------------------------------------------------------------------
 resource "google_compute_address" "outbound_psc_ip" {
   for_each     = var.outbound_psc_targets
-  project      = var.project_id
+  project      = local.project_id
   name         = "psc-ep-ip-${each.key}"
   region       = var.region
   subnetwork   = google_compute_subnetwork.gke.id

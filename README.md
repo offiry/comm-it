@@ -120,9 +120,9 @@ VPC B allows Project A to call it through **3 layers of explicit permission** in
 
 ### Edge Security: Cloud Armor WAF & Optional IP Allowlisting (Zscaler / VPN)
 Unlike a L3/L4 VPC firewall (which only checks IPs and ports), **Cloud Armor** is a **Layer 7 Web Application Firewall (WAF)** attached to Project A's External HTTPS Load Balancer (`modules/edge-ingress/main.tf`). It inspects decrypted HTTP/HTTPS requests and drops malicious traffic at the edge before it ever crosses PSC into Project B:
-- **Priority `900` (Unknown Hostnames):** `deny(404)` for any request whose `Host` header is not one of the `psc_backends` hostnames. Without it, the URL map would forward unknown hostnames to `default_backend_key` (Project B). Turn it off with `block_unknown_hosts = false`.
+- **Priority `900` (Unknown Hostnames):** `deny(404)` for any request whose `Host` header is not one of the `psc_backends` hostnames. Without it, the URL map would forward unknown hostnames to `default_backend_key` (Project B). Turn it off with `block_unknown_hosts = false` in `projects/edge-project-a`.
 - **Priority `1000` & `1001` (OWASP WAF Rules):** Preconfigured rules blocking **SQL Injection (`sqli-v33-stable`)** and **Cross-Site Scripting (`xss-v33-stable`)** attacks (`403`).
-- **Priority `2147483646` (Optional IP Allowlist):** Allows `var.allowed_source_ip_ranges` (configured in `projects/edge-project-a/variables.tf`). By default this is `["*"]` (public internet access after WAF inspection, matching the external user in the diagram). To restrict access exclusively to corporate VPN / Zscaler egress IPs, override `allowed_source_ip_ranges = ["<CIDR>"]`.
+- **Priority `2147483646` (Optional IP Allowlist):** Allows `var.allowed_source_ip_ranges` (configured in `projects/edge-project-a/variables.tf`). By default this is `["*"]` (public internet access after WAF inspection, matching the external user in the diagram). To restrict access exclusively to corporate VPN / Zscaler egress IPs, override `allowed_source_ip_ranges = ["<CIDR>"]`. Cloud Armor accepts at most 10 ranges per rule, so the module splits a longer list into several allow rules of 10 (priorities `2147483646`, `2147483645`, and so on); the variable accepts up to 100 ranges.
 - **Priority `2147483647` (Default Deny):** `deny(403)` for any source IP not matched by `allowed_source_ip_ranges`.
 
 ### GKE Node Security: Dedicated Service Account
@@ -176,8 +176,8 @@ Each stack under `projects/` has its own `backend.tf` pointing to a central GCS 
 In `bootstrap/main.tf`, the GCS state bucket is protected so **only the CI/CD workflow on the protected branch can read/modify state**:
 - **Keyless CI/CD via WIF:** A `google_iam_workload_identity_pool` + OIDC provider for GitHub Actions restricts `attribute_condition` to both `var.github_repository` **and** `var.allowed_branch_ref` (default `refs/heads/main`). No long-lived JSON service account keys exist.
 - **Privileged CI IAM (Why No Broad Human State Reader Group):**
-  - `roles/storage.objectAdmin` on the state bucket is granted **only** to the CI/CD Service Account (`tf_ci`), along with folder/org/billing bindings (`serviceUsageAdmin`, `compute.*`, `container.admin`, `iam.serviceAccountAdmin`, `iam.serviceAccountUser`, `billing.user`) when `folder_id` / `org_id` / `billing_account` are provided.
-  - `roles/resourcemanager.projectCreator` is enabled by default because this repository creates Project A and Project B with Terraform. The project creator receives project-owner access. `roles/resourcemanager.projectIamAdmin` remains opt-in because it can grant additional roles; enable it only when Terraform must manage project IAM policy.
+  - `roles/storage.objectAdmin` on the state bucket is granted **only** to the CI/CD Service Account (`tf_ci`), along with the deployment roles (`serviceUsageAdmin`, `compute.*`, `container.admin`, `iam.serviceAccountAdmin`, `iam.serviceAccountUser`) on the folder when `folder_id` is set, and `billing.user` when `billing_account` is set. With only `org_id` set, `tf_ci` gets `projectCreator` (and optionally `projectIamAdmin`) at the organization; it still owns the projects it creates, which covers the deployment.
+  - `roles/resourcemanager.projectCreator` is granted by default (on the folder, or on the organization when only `org_id` is set) because this repository creates Project A and Project B with Terraform. The project creator receives project-owner access. `roles/resourcemanager.projectIamAdmin` remains opt-in because it can grant additional roles; enable it only when Terraform must manage project IAM policy.
   - Broad human `storage.objectViewer` access is intentionally **not** granted, because Terraform state stores `tls_private_key` values in plaintext (`sensitive = true` hides CLI output, not state). In production, replace `tls_private_key` with Google-managed SSL certificates / `cert-manager` / Secret Manager.
 - **Bucket Safeguards:**
   - `uniform_bucket_level_access = true` & `public_access_prevention = "enforced"`
@@ -210,7 +210,10 @@ With **`for_each`**, resources are keyed by stable strings (`["project-b"]`, `["
 5. `google_compute_region_backend_service` (`modules/producer-platform`): `dynamic "backend"` attaches GKE standalone NEGs.
 
 ### Where `lifecycle` Blocks Are Used
-- **`create_before_destroy = true`** on `google_compute_backend_service`, `google_compute_region_network_endpoint_group`, `google_compute_ssl_certificate`, and `google_compute_region_ssl_certificate`: GCP rejects deleting a backend service, NEG, or SSL cert while a URL Map or HTTPS Proxy still references it. `create_before_destroy` creates the replacement, swaps the reference, and then deletes the old resource with zero downtime.
+- **`create_before_destroy = true`** on `google_compute_backend_service`, `google_compute_region_network_endpoint_group`, `google_compute_ssl_certificate`, and `google_compute_region_ssl_certificate`: GCP rejects deleting a backend service, NEG, or SSL cert while a URL Map or HTTPS Proxy still references it. `create_before_destroy` creates the replacement, swaps the reference, and then deletes the old resource. This only works when the replacement can exist next to the old resource, which means it needs a different name:
+  - **SSL certificates** use `name_prefix`, so every replacement gets a new name automatically.
+  - **The PSC NEG** is named `psc-neg-<key>-<hash>`, where the hash comes from the target service attachment. Changing the service attachment (the usual reason this NEG is replaced) also changes the name, so the new NEG is created next to the old one.
+  - **Backend services** (`bs-psc-<key>`, `bs-ilb-https-<project>`) keep fixed names. Changing their backends, TLS settings or Cloud Armor policy is an in-place update and needs no replacement; only changing the name or `load_balancing_scheme` forces one, and that would fail with "already exists". Change the name in the same commit if you ever need to replace one.
 - **`prevent_destroy = true`** on `google_storage_bucket.tf_state` in `bootstrap/main.tf` (the central state bucket is never ephemeral).
   - **Why `prevent_destroy` is intentionally NOT inside `modules/`:** In Terraform HCL, `prevent_destroy` **must be a literal `true` or `false`** — it cannot accept a variable (`prevent_destroy = var.is_prod` is invalid). If `prevent_destroy = true` were hardcoded inside a shared module like `modules/producer-platform`, then **no one could run `terraform destroy`** in ephemeral `dev`, `staging`, or reviewer test sandboxes without editing the shared module code first.
   - **How `dev`, `staging`, and `prod` are protected instead:**
@@ -218,7 +221,7 @@ With **`for_each`**, resources are keyed by stable strings (`["project-b"]`, `["
     - **`dev` / `staging` / sandboxes:** Call the shared `modules/` without `prevent_destroy` and allow automated `apply`/`destroy` in CI so ephemeral environments can be torn down cleanly to save cost.
     - **`prod`:** Adds **stricter CI/CD gates** (branch protection on `main`, required manual approval before `apply`, and `destroy` blocked/gated in the pipeline), while `prevent_destroy = true` is reserved for non-ephemeral singletons like `bootstrap/main.tf`.
   - **Same rule for GCP-side delete protection:** the modules are ephemeral building blocks, so they also turn off the provider's own delete guards: `google_project` uses `deletion_policy = "DELETE"` (the provider default is `PREVENT`) and `google_container_cluster` uses `deletion_protection = false` (the provider default is `true`). Whether an environment may be destroyed is decided by the pipeline (see [Running via GitHub Actions](#running-via-github-actions-cicd)), not by the module.
-  - **Why `disable_on_destroy = false` on `google_project_service`:** the provider default is `true`, which turns the API off when Terraform destroys the `google_project_service` resource. Turning off Compute or GKE while other resources in the project still depend on it can make `destroy` fail or hang, and in a shared or pre-existing project it would cut off services Terraform doesn't own. With `false`, Terraform stops managing the API but leaves it enabled. When the module created the project (`create_project = true`), deleting the project removes its APIs anyway, so this setting matters mainly with `create_project = false`.
+  - **Why `disable_on_destroy = false` on `google_project_service`:** in Google provider 6.x (used by `bootstrap/` and `edge-project-a/`) the default is `true`, which turns the API off when Terraform destroys the `google_project_service` resource; provider 7.0 changed the default to `false` (used by `workload-project-b/infra`). Setting it explicitly gives the same behavior in every stack, whichever provider version it uses. Turning off Compute or GKE while other resources in the project still depend on it can make `destroy` fail or hang, and in a shared or pre-existing project it would cut off services Terraform doesn't own. With `false`, Terraform stops managing the API but leaves it enabled. When the module created the project (`create_project = true`), deleting the project removes its APIs anyway, so this setting matters mainly with `create_project = false`.
 - **`ignore_changes = [node_pool, initial_node_count]`** on `google_container_cluster`:
   - **Why `node_pool`:** `node_pool` is a built-in attribute of `google_container_cluster` in the GCP provider schema, which we intentionally omit from the cluster block because `google_container_node_pool.primary_nodes` manages the real node pool separately:
     - **1st `apply`:** `google_container_cluster.primary` finishes with `node_pool = []` (after `remove_default_node_pool = true`), and then `google_container_node_pool.primary_nodes` creates `primary-pool`.
@@ -518,7 +521,7 @@ By default (`create_project = true`, `enable_apis = true`), Terraform creates **
 
 **Assumptions:**
 - **Billing Account (`billing_account`) already exists:** A GCP Billing Account cannot be created by Terraform (it requires payment/invoice setup in the GCP Console) and is required to enable APIs and provision GKE/Load Balancers.
-- **Organization ID (`org_id`) & Folder ID (`folder_id`) are optional:** An `org_id` (if used) exists beforehand via Google Workspace / Cloud Identity; a `folder_id` can either be pre-existing or created via `google_folder` if an `org_id` is present. Leaving both `null` works for standalone accounts with a valid `billing_account`.
+- **Organization ID (`org_id`) & Folder ID (`folder_id`) are optional:** An `org_id` (if used) exists beforehand via Google Workspace / Cloud Identity; a `folder_id` can either be pre-existing or created via `google_folder` if an `org_id` is present. Leaving both `null` works only when a **person** runs Terraform locally from a standalone account with a valid `billing_account`. The CI path needs `folder_id` or `org_id`: GCP does not let a service account create a project without a parent folder or organization, and `bootstrap/` grants `projectCreator` to `tf_ci` only on one of them.
 - **Permissions:** The identity running Terraform has `roles/resourcemanager.projectCreator` and `roles/billing.user`. Set `create_project = false` only when deploying into pre-existing projects and grant the equivalent project-level permissions separately.
 
 1. **Bootstrap State & WIF** (one-time, in your seed/admin project):
@@ -526,6 +529,7 @@ By default (`create_project = true`, `enable_apis = true`), Terraform creates **
    cd bootstrap
    terraform init && terraform apply
    ```
+   Bootstrap enables the APIs it needs in the seed project first (Cloud Billing, Cloud Resource Manager, IAM, IAM Credentials, Service Usage, Cloud Storage and STS), so a brand-new seed project works on the first apply. These APIs are kept on when bootstrap is destroyed, because other tools in the seed project may use them.
 2. **Deploy Producer Infra (Project B — `infra/`):** Update `backend.tf` with your state bucket name, then create `terraform.tfvars` from the example (filling in `project_id`, `billing_account`, `folder_id`/`org_id`, and `consumer_project_a_id`):
    ```bash
    cd projects/workload-project-b/infra
@@ -589,7 +593,9 @@ gcloud compute url-maps describe edge-https-url-map --global --project=PROJECT_A
 gcloud compute security-policies describe edge-cloud-armor-policy --project=PROJECT_A
 
 # Inspect the consumer-side PSC NEG and its connection status.
-gcloud compute network-endpoint-groups describe psc-neg-project-b --region=REGION --project=PROJECT_A
+# The NEG name ends with a hash of the service attachment (psc-neg-project-b-<hash>), so list it first.
+gcloud compute network-endpoint-groups list --filter="name~^psc-neg-project-b-" --project=PROJECT_A
+gcloud compute network-endpoint-groups describe psc-neg-project-b-HASH --region=REGION --project=PROJECT_A
 
 # Inspect the producer service attachment, accepted consumers, and PSC connection status.
 gcloud compute service-attachments describe psc-sa-project-b --region=REGION --project=PROJECT_B
@@ -648,7 +654,6 @@ These are deliberate simplifications or open items. None blocks the demo, but ea
 - **Manual NEG wiring:** after the `k8s/` apply, the GKE-created NEG self-links must be copied into `gke_neg_ids` and `infra/` applied again (Deployment Order, step 3).
 - **CI cannot authenticate yet:** the WIF provider in `bootstrap/` only trusts `refs/heads/main`, while the repository works on `develop`, and there is no GitHub Actions workflow file in the repository. Set `allowed_branch_ref` to the branch you deploy from and add a workflow before relying on CI.
 - **Mixed Google provider versions:** `projects/workload-project-b/infra` and `modules/producer-platform` use `hashicorp/google ~> 7.0`, while `bootstrap/`, `projects/edge-project-a` and `projects/workload-project-b/k8s` use `~> 6.0`. Remote state works across them, but one major version everywhere is simpler to maintain.
-- **`outbound_psc_ip` project reference:** `google_compute_address.outbound_psc_ip` in `modules/producer-platform` uses `var.project_id` instead of `local.project_id`, so it has no dependency on the created project. It only matters when `outbound_psc_targets` is set.
 - **Flask pod hardening:** the container runs as root, has no CPU/memory requests or limits, uses the mutable `python:3.12-slim` tag, and installs Flask and Gunicorn with `pip` at every start. A real deployment should build an image in CI and pin it by digest (see Artifact Registry above).
 - **Availability and cluster hardening:** ingress-nginx runs one replica with no PodDisruptionBudget; GKE has no Workload Identity, Shielded/Secure Boot node settings or network policy configured.
 - **No HTTP to HTTPS redirect:** the external load balancer listens only on `443`; plain `http://` requests get no response rather than a redirect.

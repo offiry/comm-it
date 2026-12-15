@@ -43,3 +43,9 @@ variable "allowed_source_ip_ranges" {
   type        = list(string)
   default     = ["*"]
 }
+
+variable "block_unknown_hosts" {
+  description = "Return 404 at Cloud Armor for hostnames no producer serves (otherwise they reach the default backend, Project B)."
+  type        = bool
+  default     = true
+}

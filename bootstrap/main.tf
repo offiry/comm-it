@@ -65,6 +65,28 @@ provider "google" {
 }
 
 # -----------------------------------------------------------------------------
+# Seed project APIs
+# -----------------------------------------------------------------------------
+# A new seed project has none of these enabled. Bootstrap needs IAM and Storage;
+# the CI service account lives here, so its calls (token exchange, project
+# creation, billing link, enabling APIs in Projects A/B) are also checked
+# against the APIs enabled in this project.
+resource "google_project_service" "seed" {
+  for_each = toset([
+    "cloudbilling.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    "iam.googleapis.com",
+    "iamcredentials.googleapis.com",
+    "serviceusage.googleapis.com",
+    "storage.googleapis.com",
+    "sts.googleapis.com",
+  ])
+  project            = var.seed_project_id
+  service            = each.value
+  disable_on_destroy = false
+}
+
+# -----------------------------------------------------------------------------
 # Hardened GCS Terraform State Bucket
 # -----------------------------------------------------------------------------
 resource "google_storage_bucket" "tf_state" {
@@ -84,6 +106,8 @@ resource "google_storage_bucket" "tf_state" {
   lifecycle {
     prevent_destroy = true
   }
+
+  depends_on = [google_project_service.seed]
 }
 
 # -----------------------------------------------------------------------------
@@ -92,11 +116,15 @@ resource "google_storage_bucket" "tf_state" {
 resource "google_service_account" "tf_ci" {
   account_id   = "terraform-ci-runner"
   display_name = "Terraform CI/CD Runner (WIF)"
+
+  depends_on = [google_project_service.seed]
 }
 
 resource "google_iam_workload_identity_pool" "github" {
   workload_identity_pool_id = "github-actions-pool"
   display_name              = "GitHub Actions Pool"
+
+  depends_on = [google_project_service.seed]
 }
 
 resource "google_iam_workload_identity_pool_provider" "github" {
