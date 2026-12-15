@@ -95,6 +95,7 @@ locals {
   # needs no backslash escaping inside the Cloud Armor expression string.
   known_hosts       = distinct([for h in flatten([for b in values(var.psc_backends) : b.hosts]) : lower(h)])
   known_hosts_regex = "^(${join("|", [for h in local.known_hosts : replace(h, ".", "[.]")])})(:443)?$"
+  unknown_host_expr = "!request.headers['host'].lower().matches('${local.known_hosts_regex}')"
 }
 
 resource "google_compute_security_policy" "cloud_armor" {
@@ -103,6 +104,15 @@ resource "google_compute_security_policy" "cloud_armor" {
   description = "WAF policy protecting the Global External HTTPS Load Balancer"
 
   depends_on = [google_project_service.apis]
+
+  lifecycle {
+    # Cloud Armor rejects a sub-expression longer than 1,024 characters, which
+    # a long psc_backends host list can reach. Fail at plan time instead.
+    precondition {
+      condition     = !var.block_unknown_hosts || length(local.unknown_host_expr) <= 1024
+      error_message = "The unknown-host rule expression is longer than Cloud Armor's 1,024-character limit. Use fewer hostnames or set block_unknown_hosts = false."
+    }
+  }
 
   dynamic "rule" {
     for_each = var.cloud_armor_rules
@@ -130,7 +140,7 @@ resource "google_compute_security_policy" "cloud_armor" {
 
       match {
         expr {
-          expression = "!request.headers['host'].lower().matches('${local.known_hosts_regex}')"
+          expression = local.unknown_host_expr
         }
       }
     }
@@ -175,10 +185,16 @@ resource "google_compute_region_network_endpoint_group" "psc_neg" {
   for_each = var.psc_backends
 
   project = local.project_id
-  # The suffix changes whenever the target service attachment changes (the
-  # only usual reason this NEG is replaced), so create_before_destroy can create
-  # the new NEG next to the old one instead of failing on a duplicate name.
-  name                  = "psc-neg-${each.key}-${substr(sha1(each.value.service_attachment), 0, 8)}"
+  # The suffix is a hash of every argument whose change replaces this NEG
+  # (target service attachment, region, network, subnetwork), so
+  # create_before_destroy can create the new NEG next to the old one instead
+  # of failing on a duplicate name.
+  name = "psc-neg-${each.key}-${substr(sha1(jsonencode([
+    each.value.service_attachment,
+    var.region,
+    google_compute_network.vpc_a.id,
+    google_compute_subnetwork.edge_subnet.id,
+  ])), 0, 8)}"
   region                = var.region
   network_endpoint_type = "PRIVATE_SERVICE_CONNECT"
   psc_target_service    = each.value.service_attachment

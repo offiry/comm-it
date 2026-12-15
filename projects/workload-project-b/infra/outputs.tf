@@ -58,3 +58,8 @@ output "app_tls_private_key" {
   value       = module.producer_platform.app_tls_private_key
   sensitive   = true
 }
+
+output "app_service_dns_name" {
+  description = "Flask Service DNS name on the Flask certificate, read by k8s/ so the names cannot drift apart."
+  value       = module.producer_platform.app_service_dns_name
+}

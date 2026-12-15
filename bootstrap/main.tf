@@ -67,8 +67,9 @@ provider "google" {
 # -----------------------------------------------------------------------------
 # Seed project APIs
 # -----------------------------------------------------------------------------
-# A new seed project has none of these enabled. Bootstrap needs IAM and Storage;
-# the CI service account lives here, so its calls (token exchange, project
+# Some of these are on by default in a new project, others are not, so all are
+# declared explicitly. Bootstrap needs IAM and Storage; the CI service account
+# lives here, so its calls (token exchange, project
 # creation, billing link, enabling APIs in Projects A/B) are also checked
 # against the APIs enabled in this project.
 resource "google_project_service" "seed" {

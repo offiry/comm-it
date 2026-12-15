@@ -130,4 +130,9 @@ variable "app_service_dns_name" {
   description = "In-cluster DNS name of the Flask Service (<service>.<namespace>.svc.cluster.local). Used as the Flask certificate's name and verified by NGINX."
   type        = string
   default     = "flask-https-app.app-https.svc.cluster.local"
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?[.][a-z0-9]([-a-z0-9]*[a-z0-9])?[.]svc[.]cluster[.]local$", var.app_service_dns_name))
+    error_message = "app_service_dns_name must look like <service>.<namespace>.svc.cluster.local; k8s/ reads the Service name and namespace from it."
+  }
 }

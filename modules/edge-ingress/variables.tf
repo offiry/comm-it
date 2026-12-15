@@ -60,6 +60,14 @@ variable "psc_backends" {
     backend_sni          = string
     backend_trust_anchor = string
   }))
+
+  # Keys become part of resource names: psc-neg-<key>-<8-char hash> must fit
+  # GCP's 63-character limit, and names allow only lowercase letters, digits
+  # and hyphens.
+  validation {
+    condition     = alltrue([for k in keys(var.psc_backends) : can(regex("^[a-z]([-a-z0-9]{0,44}[a-z0-9])?$", k))])
+    error_message = "Each psc_backends key must be 1-46 characters of lowercase letters, digits and hyphens, start with a letter and not end with a hyphen."
+  }
 }
 
 variable "default_backend_key" {

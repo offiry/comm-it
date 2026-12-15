@@ -63,3 +63,8 @@ output "app_tls_private_key" {
   value       = tls_private_key.app.private_key_pem
   sensitive   = true
 }
+
+output "app_service_dns_name" {
+  description = "In-cluster DNS name (<service>.<namespace>.svc.cluster.local) on the Flask certificate. k8s/ derives the Service name and namespace from it."
+  value       = var.app_service_dns_name
+}
