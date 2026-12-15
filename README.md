@@ -56,6 +56,33 @@ Project C is illustrative of a future producer; the current repository contains 
 
 In the current implementation, the hostname distinguishes producers. In the proposed alternative, all producers share `api.example.com` and the edge URL map selects a producer using the path prefix.
 
+### SNI, SAN, and CA Validation Order
+Certificate verification is more than matching a hostname. Each backend TLS client performs these checks in order:
+
+```text
+1. SNI says which hostname the client expects.
+2. The server presents its leaf certificate.
+3. SAN verifies that the certificate contains that expected hostname.
+4. The CA trust check verifies that a trusted CA signed the certificate chain.
+5. The client also checks validity dates and other TLS certificate constraints.
+
+SNI: expected hostname
+  │
+  ▼
+Leaf certificate:
+  SAN: expected hostname
+  Issuer: trusted internal CA
+  │
+  ├── SAN check: does the certificate cover the expected hostname?
+  └── CA check: does the chain terminate at a trusted CA?
+```
+
+The **SNI** value identifies the requested hostname, while the **SAN** proves that the presented certificate is valid for that hostname. The **CA** proves that a trusted authority signed the certificate; it does not select or prove the hostname by itself.
+
+- **Hop 2:** Project A sends `b.example.com` as SNI, checks the Project B ILB certificate's SAN, and validates its chain against the internal CA public certificate received from Project B's remote state.
+- **Hop 3:** Project B's internal load balancer sends `b.example.com` as SNI, checks the NGINX certificate's SAN, and validates its chain against the internal CA configured in Project B.
+- **Hop 4:** NGINX sends `flask-https-app.app-https.svc.cluster.local` as SNI, checks the Flask certificate's SAN, and validates its chain against `ca.crt` in the ingress Secret.
+
 ### Certificates: Who Serves What
 
 There are **four TLS connections** and **five certificates**: four leaf certificates that servers present, plus one internal CA certificate that is never presented and is only used to verify the internal leaves.
@@ -69,7 +96,7 @@ There are **four TLS connections** and **five certificates**: four leaf certific
 
 **Where each certificate is created and who knows the CA:**
 - **Frontend certificate:** created in Project A (`modules/edge-ingress`), self-signed because the demo has no real domain. With a real domain, replace it with a Google-managed certificate.
-- **Internal CA and the three internal leaves:** created in Project B (`modules/producer-platform`). The CA **private key** is stored in Project B's `infra/` Terraform state.
+- **Internal CA and the three internal leaves:** created in Project B (`modules/producer-platform`). The CA **private key** is stored in Project B's `infra/` Terraform state. Anyone who can read that state can issue certificates that every internal TLS verifier trusts, so this is a demo-only PKI design. For production, manage the CA with a dedicated PKI system such as Certificate Authority Service or cert-manager, protect its private key with IAM/KMS, and keep it out of ordinary Terraform state.
 - **Project A's configuration** uses only the CA's **public certificate** from Project B's remote state (`tls_ca_certificate`) as its trust anchor; no Project A resource holds a private key of Project B. This is a configuration boundary, not an access boundary: `terraform_remote_state` downloads Project B's whole state file, so whoever runs Project A's stack can read everything in it, including the CA and leaf private keys. In this repository one CI identity runs every stack, so the two are the same. To make it a real boundary, publish the CA certificate somewhere Project A can read on its own (for example a Secret Manager secret or a GCS object) and remove Project A's read access to Project B's state.
 - **The `k8s/` stack** reads the NGINX and Flask certificates and the CA certificate from Project B's `infra/` state and stores them as Kubernetes Secrets.
 - **Health checks** (Google probers → NGINX on `443`) use HTTPS but do not verify certificates; Google health checks don't support backend certificate verification.
@@ -657,6 +684,7 @@ These are deliberate simplifications or open items. None blocks the demo, but ea
 - **Manual NEG wiring:** after the `k8s/` apply, the GKE-created NEG self-links must be copied into `gke_neg_ids` and `infra/` applied again (Deployment Order, step 3).
 - **CI cannot authenticate yet:** the WIF provider in `bootstrap/` only trusts `refs/heads/main`, while the repository works on `develop`, and there is no GitHub Actions workflow file in the repository. Set `allowed_branch_ref` to the branch you deploy from and add a workflow before relying on CI.
 - **Mixed Google provider versions:** `projects/workload-project-b/infra` and `modules/producer-platform` use `hashicorp/google ~> 7.0`, while `bootstrap/`, `projects/edge-project-a` and `projects/workload-project-b/k8s` use `~> 6.0`. Remote state works across them, but one major version everywhere is simpler to maintain.
+- **CA private key in Terraform state:** the demo CA private key is stored in Project B's `infra/` state. Anyone with state-read access can issue certificates trusted by the internal load balancers and NGINX. Production should use Certificate Authority Service or cert-manager, with the CA private key protected by IAM/KMS and excluded from ordinary Terraform state.
 - **Flask pod hardening:** the container runs as root, has no CPU/memory requests or limits, uses the mutable `python:3.12-slim` tag, and installs Flask and Gunicorn with `pip` at every start. A real deployment should build an image in CI and pin it by digest (see Artifact Registry above).
 - **Availability and cluster hardening:** ingress-nginx runs one replica with no PodDisruptionBudget; GKE has no Workload Identity, Shielded/Secure Boot node settings or network policy configured.
 - **No HTTP to HTTPS redirect:** the external load balancer listens only on `443`; plain `http://` requests get no response rather than a redirect.
