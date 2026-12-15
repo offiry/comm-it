@@ -1,27 +1,47 @@
 # Multi-Project GCP End-to-End HTTPS Architecture (Terraform Only)
 
-This repository implements a **100% Terraform-managed**, zero-trust, multi-project GCP architecture with **end-to-end HTTPS (TLS) encryption at every single network hop** — from the external user all the way to the Flask application pod inside a private GKE cluster.
+This repository implements a **100% Terraform-managed**, zero-trust, multi-project GCP architecture with HTTPS on each network hop. The current implementation routes to producers by hostname. This README also documents a proposed alternative that uses one shared hostname (for example, `api.example.com`) and routes by URL path.
 
+### Current topology (implemented): one hostname per producer
 ```text
 External User
-   │  HTTPS
+   │ HTTPS (b.example.com)
    ▼
 [Project A | VPC A]
-  Cloud Armor WAF ──► Global External HTTPS Load Balancer (protocol = HTTPS)
-                            │  HTTPS over Private Service Connect (PSC NEG)
+  Cloud Armor WAF ──► Global External HTTPS Load Balancer
+                            │ HTTPS over PSC (consumer NEG)
                             ▼
 [Project B | VPC B]
-  PSC Service Attachment ──► Regional Internal HTTPS Load Balancer (INTERNAL_MANAGED)
-                                   │  HTTPS (Standalone Zonal NEG)
+  PSC Service Attachment ──► Regional Internal HTTPS Load Balancer
+                                   │ HTTPS (GKE standalone zonal NEG)
                                    ▼
                              Private GKE Cluster
-                                   │  HTTPS
+                                   │ HTTPS
                                    ▼
-                             NGINX Ingress Controller (backend-protocol: HTTPS)
-                                   │  HTTPS (port 8443)
+                             NGINX Ingress Controller
+                                   │ HTTPS (port 8443)
                                    ▼
                              Flask + Gunicorn App Pod
 ```
+
+Future producers use their own hostnames in this current topology (for example, Project C could use `c.example.com`).
+
+### Proposed alternative (not implemented): one shared hostname, routes by path
+```text
+https://api.example.com/api/b/... ──┐
+                                     ├──► [Project A: Cloud Armor + Global HTTPS LB]
+https://api.example.com/api/c/... ──┘      URL map: host + path
+                                             /api/b/* │ /api/c/*
+                                            ┌─────────┴─────────┐
+                                            ▼                   ▼
+                                         PSC NEG B           PSC NEG C
+                                            ▼                   ▼
+                                [Project B: PSC SA]  [Project C: PSC SA]
+                                  → Internal LB       → Internal LB
+                                  → GKE/NGINX         → GKE/NGINX
+```
+
+Project C is illustrative of a future producer; the current repository contains the Project B deployment. The proposed shared-host/path-based URL-map changes are documented below and are not yet implemented in `modules/edge-ingress`.
 
 ---
 
@@ -29,10 +49,24 @@ External User
 
 | Hop | From → To | Mechanism |
 |---|---|---|
-| **1** | External User → External LB | `google_compute_target_https_proxy` with `google_compute_ssl_certificate` (protected by Cloud Armor) |
+| **1** | External User → External LB | `google_compute_target_https_proxy` with a certificate for the configured frontend hostname (currently `b.example.com`; `api.example.com` in the proposed alternative), protected by Cloud Armor |
 | **2** | External LB → PSC → Internal LB | External `google_compute_backend_service` sets `protocol = "HTTPS"`, re-encrypting traffic over the PSC NEG |
 | **3** | Internal LB → GKE NGINX Ingress | Regional `google_compute_region_backend_service` (`INTERNAL_MANAGED`) sets `protocol = "HTTPS"` + `https_health_check` targeting GKE's standalone NEG on port `443` |
 | **4** | NGINX Ingress → Flask Pod | `kubernetes_ingress_v1` sets `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"`, forwarding TLS traffic to Gunicorn/Flask listening on port `8443` with a mounted `kubernetes.io/tls` Secret |
+
+In the current implementation, the hostname distinguishes producers. In the proposed alternative, all producers share `api.example.com` and the edge URL map selects a producer using the path prefix.
+
+### Packet Journey: External User to Flask Pod
+There are **four separate TLS connections**. Each load balancer or proxy terminates its incoming TLS connection and, where configured, originates a new TLS connection to the next hop. PSC transports the second connection; PSC itself does not terminate TLS.
+
+| Step | Connection and TLS | Address behavior |
+|---|---|---|
+| **1** | User → global external HTTPS LB (**TLS 1**) | The user connects to Project A's global IP on port `443`. The frontend certificate is presented and Cloud Armor evaluates the HTTP request after frontend TLS termination. Cloud Armor sees the client source IP; the load balancer also carries client information in forwarded headers such as `X-Forwarded-For`. |
+| **2** | External LB → PSC NEG → producer ILB (**TLS 2**) | The external LB opens a new HTTPS backend connection through the consumer PSC NEG. The PSC NEG endpoint has an address allocated from Project A's subnet, `10.10.0.0/24` (for example, `10.10.0.x`). This is the consumer endpoint address, **not the original user's source IP**. PSC carries the connection to Project B's service attachment and internal-LB frontend. |
+| **3** | PSC service attachment → internal-LB proxy → GKE NGINX NEG (**TLS 3**) | The service attachment's PSC NAT subnet (`10.20.17.0/24`) provides source NAT for incoming consumer traffic; the producer-side connection is seen with a PSC NAT source address. The regional internal HTTPS LB then terminates that TLS connection and its Envoy proxy originates a separate HTTPS backend connection from the proxy-only subnet (`10.20.16.0/24`) to an NGINX ingress endpoint on port `443`. That proxy-only address is the source of a new proxied connection, not another translation of the user's TCP connection. The endpoint is a GKE Pod IP in the configured pod range (`10.24.0.0/14`). |
+| **4** | NGINX Ingress → Flask Pod (`:8443`, **TLS 4**) | NGINX terminates the incoming TLS connection and, because the Ingress sets `backend-protocol = "HTTPS"`, creates a new HTTPS connection to a Flask backend endpoint on port `8443`. The NGINX and Flask Pod IPs are allocated from the GKE pod range. |
+
+**Important address distinction:** `10.10.0.x → 10.20.17.x → 10.20.16.x → 10.24.x.x` is a useful way to remember which network ranges participate, but it is **not one packet's source IP being NATed through every range**. `10.10.0.x` is the PSC consumer endpoint address; PSC applies source NAT on the producer side; then the internal LB proxy creates a new backend connection sourced from `10.20.16.x`. The end-user IP is not preserved as the L3 source all the way to Flask.
 
 > **Why two special subnets in VPC B?**
 > 1. `REGIONAL_MANAGED_PROXY` (`proxy_only_subnet`): Required by GCP's Regional Internal Application Load Balancer (`INTERNAL_MANAGED`) to host its Envoy proxies.
@@ -147,7 +181,7 @@ With **`for_each`**, resources are keyed by stable strings (`["project-b"]`, `["
 
 ### Where `dynamic` Blocks Are Used (and Why)
 `dynamic` is used **only for repeatable nested blocks inside a single resource** (never for top-level resources, which use `for_each`):
-1. `google_compute_url_map` (`modules/edge-ingress`): `dynamic "host_rule"` and `dynamic "path_matcher"` automatically add routing rules for every entry in `var.psc_backends`.
+1. `google_compute_url_map` (`modules/edge-ingress`): the current `dynamic "host_rule"` and `dynamic "path_matcher"` blocks implement host-based routing. The shared-host topology below requires adding path rules to a single host matcher; that change is not yet implemented in the module.
 2. `google_compute_security_policy` (`modules/edge-ingress`): `dynamic "rule"` injects Cloud Armor WAF rules (SQLi, XSS, etc.) from a list variable.
 3. `google_compute_service_attachment` (`modules/producer-platform`): `dynamic "consumer_accept_lists"` whitelists multiple consumer project IDs + connection limits.
 4. `google_container_cluster` (`modules/producer-platform`): `dynamic "cidr_blocks"` inside `master_authorized_networks_config`.
@@ -173,31 +207,86 @@ With **`for_each`**, resources are keyed by stable strings (`["project-b"]`, `["
 
 ## 5. Scaling & Extended Topologies (Beyond the Diagram)
 
-### How to Add Project C, D, E... (What Changes in Project A?)
-1. **Create the new producer** (`projects/workload-project-c/`) calling `modules/producer-platform` + `modules/k8s-https-workload`, with Project A's ID in `allowed_consumers`.
-2. **Update `projects/edge-project-a/main.tf`** (~5 lines):
-   - Add `data "terraform_remote_state" "project_c"`
-   - Add one entry to `psc_backends`:
-     ```hcl
-     project-c = {
-       service_attachment = data.terraform_remote_state.project_c.outputs.psc_service_attachment
-       hosts              = ["c.example.com"]
-     }
-     ```
-   `for_each` + `dynamic` blocks automatically provision the new PSC NEG, HTTPS Backend Service, Cloud Armor attachment, and URL Map host rule.
+### Current topology: one hostname per producer (implemented)
+Project A currently uses a separate host rule for each producer. Project B is configured with `b.example.com`; a future Project C could use `c.example.com`. The edge URL map sends each hostname to its matching PSC backend. This is the behavior implemented by the current `psc_backends` input and URL-map resources.
 
-#### Routing Across Projects & Multiple Services in One Cluster
-When routing by path (e.g., `api.example.com/api/b/...` vs `api.example.com/api/c/...`), **Project A** picks the VPC and **NGINX Ingress** picks the Kubernetes Service:
+### Proposed alternative: one shared hostname, routing by path
+The target public API uses one DNS name, such as `api.example.com`, for all producer projects:
 
 ```text
-https://api.example.com/api/b/... ──► Project A (URL Map path_rule) ──► PSC NEG B ──► VPC B
-https://api.example.com/api/c/... ──► Project A (URL Map path_rule) ──► PSC NEG C ──► VPC C
+https://api.example.com/api/b/... ──► Project A URL map ──► PSC NEG B ──► Project B
+https://api.example.com/api/c/... ──► Project A URL map ──► PSC NEG C ──► Project C
 
-Inside VPC B (2 Services in 1 GKE Cluster):
-  Internal HTTPS LB ──► NGINX Ingress
-                           ├── /api/b/orders/* ──► orders-svc:443 (HTTPS Pod)
-                           └── /api/b/users/*  ──► users-svc:443  (HTTPS Pod)
+Inside Project B, NGINX can route further:
+  /api/b/orders/* ──► orders-svc
+  /api/b/users/*  ──► users-svc
 ```
+
+#### Required edge-module change
+The current `modules/edge-ingress` input and URL map are host-per-backend: each `psc_backends` entry has its own `hosts`, and the module creates one host rule and matcher per backend. Do **not** set `hosts = ["api.example.com"]` on every backend; that would create duplicate host rules rather than path routing.
+
+Refactor the URL-map inputs so PSC backends remain keyed by producer, while host routing is defined separately. The intended shape is:
+
+```hcl
+psc_backends = {
+  project-b = {
+    service_attachment = data.terraform_remote_state.project_b.outputs.psc_service_attachment
+  }
+  project-c = {
+    service_attachment = data.terraform_remote_state.project_c.outputs.psc_service_attachment
+  }
+}
+
+host_routes = {
+  api = {
+    hosts               = ["api.example.com"]
+    default_backend_key = "project-b"
+    path_rules = [
+      { paths = ["/api/b", "/api/b/*"], backend_key = "project-b" },
+      { paths = ["/api/c", "/api/c/*"], backend_key = "project-c" }
+    ]
+  }
+}
+```
+
+Implement this as one `host_rule` for `api.example.com` and one `path_matcher` containing `path_rule` blocks. Each path rule's `service` references the corresponding `google_compute_backend_service.psc[key]`. Keep a deliberate default backend for unmatched paths, or route them to a dedicated not-found backend. The module must also derive the frontend certificate hostname from the host routes (or a dedicated hostname input), rather than relying on a separate hostname per backend.
+
+#### Producer and application changes
+- Set each producer's `ingress_host` to `api.example.com`. The incoming `Host` header is preserved through the load balancers, so the GKE Ingress rule and TLS certificate in **every producer** must accept that shared host. Project B's current example is `b.example.com`; update it for this topology.
+- The URL map selects a backend but does **not** remove `/api/b` or `/api/c` from the request path. Configure the producer's NGINX Ingress and application to accept the prefix, or deliberately add a URL rewrite and make the app serve the rewritten path.
+- The current Flask example only handles `/` and `/healthz`. It needs routes for the chosen API prefix, or a rewrite to `/`. Preserve a working health-check route: Project B's internal load-balancer health check currently requests `/healthz` using the configured ingress host.
+- Create one DNS record for `api.example.com` pointing to Project A's global load-balancer IP. This repository currently outputs the IP but does not create that DNS record. Use a publicly trusted certificate for a real public endpoint; a matching SAN on the current self-signed certificate does not make it trusted by clients.
+
+#### How to Add Project C, D, E...
+Repeat these steps for each new producer:
+
+1. **Create its project stack** (for example, `projects/workload-project-c/`) using `modules/producer-platform` and `modules/k8s-https-workload`. Give it its own Terraform state, region/network settings, and workload configuration.
+2. **Allow Project A to consume it.** Include Project A's project ID in the new producer's `allowed_consumers`, so its PSC service attachment permits the consumer.
+3. **Apply the producer first.** Apply its `infra/` stack to create the service attachment, then its `k8s/` stack. Discover the GKE-created NEG self-links and pass them to the producer infra input before re-applying infra. Remote state exposes outputs but does not orchestrate these applies.
+4. **Add a remote-state data source** in `projects/edge-project-a/main.tf` for the producer's `infra` state:
+   ```hcl
+   data "terraform_remote_state" "project_c" {
+     backend = "gcs"
+     config = {
+       bucket = var.state_bucket
+       prefix = "projects/workload-project-c/infra"
+     }
+   }
+   ```
+5. **Add a keyed backend** to Project A's `psc_backends`, referencing that state output:
+   ```hcl
+   project-c = {
+     service_attachment = data.terraform_remote_state.project_c.outputs.psc_service_attachment
+     hosts              = ["c.example.com"] # current host-based topology
+   }
+   ```
+
+Then choose one of the two routing models:
+
+- **Current, implemented host-based routing:** Give each producer a distinct hostname (`c.example.com`, `d.example.com`, etc.). Point each DNS name to Project A's global load-balancer IP. The current module creates a host rule and PSC NEG/backend service for each backend; its frontend certificate SANs are generated from the configured backend hosts.
+- **Proposed shared-host routing:** Keep the producer backend entry, but add a path rule to the shared `api.example.com` host matcher, such as `/api/c` and `/api/c/*` → `project-c`. This requires the URL-map refactor described above; do not add `api.example.com` as a separate host rule for every backend.
+
+In both models, the PSC NEG, HTTPS backend service, and Cloud Armor attachment are per producer backend. Only the URL-map and hostname/DNS configuration differ.
 
 ### Connecting Two Consumers / Workloads to Each Other (Mutual PSC)
 PSC is **unidirectional** (Consumer → Producer). Two pure consumers cannot initiate traffic to each other directly over PSC. To let **Project B** and **Project C** communicate privately over PSC:
@@ -241,6 +330,104 @@ PSC Service Attachment ──► Internal HTTPS LB (VPC B)
 - **Higher Cost:** You pay for a Global External ALB, Regional Internal ALB, PSC data processing/endpoints, Cloud NAT, and GKE control plane per producer project.
 - **Added Latency:** Every request traverses multiple L7 proxy hops (`GFE → PSC → Internal Envoy ILB → NGINX Ingress → Gunicorn/Flask`).
 - **Operational Complexity:** Every producer VPC requires 2 dedicated special-purpose subnets (`REGIONAL_MANAGED_PROXY` and `PRIVATE_SERVICE_CONNECT`), and TLS certificates must be managed/rotated at every hop.
+
+### Demo-Oriented Choices vs. Real `dev`/`staging`/`prod`
+- **Artifact Registry for app images and Helm charts (proposed; not implemented):** The current `modules/k8s-https-workload/main.tf` runs `python:3.12-slim`, installs Flask/Gunicorn when the Pod starts, and downloads `ingress-nginx` from its upstream Helm repository. A production design should build and publish immutable artifacts in CI, then deploy them from Artifact Registry:
+
+  ```text
+  CI build identity ──push──► Artifact Registry
+                               ├── app-images/       Flask container image
+                               └── helm-charts/      versioned OCI Helm charts
+
+  Terraform runner ──pull chart──► Helm provider installs the chart in GKE
+  GKE node service account ──pull image──► Artifact Registry app image
+  ```
+
+  **Keep the two pull paths distinct:**
+  - **Helm charts are fetched by the Terraform runner**, because the Helm provider downloads and installs the chart during `terraform apply`. GKE does not pull Helm charts. Mirror/package the `ingress-nginx` chart and package the Flask workload as OCI charts in Artifact Registry. Artifact Registry stores OCI Helm charts in Docker-format repositories.
+  - **Container images are fetched by GKE nodes** when Kubernetes schedules or restarts Pods. The node service account needs `roles/artifactregistry.reader` on the image repository. The existing `roles/container.defaultNodeServiceAccount` grant is for GKE node operation; add the Artifact Registry reader grant explicitly and scope it to the repository where possible.
+  - **CI publishing permissions are separate:** grant the build identity `roles/artifactregistry.writer` on the repositories it publishes to. Grant the Terraform runner `roles/artifactregistry.reader` on the chart repository and configure its Helm OCI authentication using the short-lived credentials from WIF. Do not put registry passwords or long-lived service-account keys in Terraform state.
+
+  **Which identity is the Terraform runner?** `bootstrap/main.tf` creates `google_service_account.tf_ci` and binds GitHub's OIDC identity to it through Workload Identity Federation. A GitHub Actions job should authenticate as that service account (not as the GKE node service account). For example:
+
+  **One-time bootstrap comes first:** `tf_ci` and its WIF provider do not exist yet, so GitHub Actions cannot authenticate to create them. An administrator must first authenticate locally to the seed project and run `terraform apply` in `bootstrap/`, with permissions to create the state bucket, service account, WIF pool/provider, and required IAM bindings. This is normally done once per seed-project/CI setup, not once per workload project. After bootstrap succeeds, retrieve the identifiers below and add them to GitHub; subsequent Terraform deployments, including new producer projects, can then run through WIF. The `bootstrap/` root currently has no remote backend configured, so its own state is local and should be protected and backed up.
+
+  ```yaml
+  - uses: google-github-actions/auth@v2
+    with:
+      workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+      service_account: ${{ vars.TF_CI_SERVICE_ACCOUNT }}
+  - uses: google-github-actions/setup-gcloud@v2
+  ```
+
+  To get `TF_CI_SERVICE_ACCOUNT`, read `seed_project_id` from the bootstrap configuration. `bootstrap/main.tf` creates the account with the fixed ID `terraform-ci-runner` in that project, so its email is:
+
+  ```text
+  terraform-ci-runner@SEED_PROJECT_ID.iam.gserviceaccount.com
+  ```
+
+  For example, if `seed_project_id = "my-bootstrap-project"`, set the value to `terraform-ci-runner@my-bootstrap-project.iam.gserviceaccount.com`. You can verify it after applying bootstrap:
+
+  ```sh
+  gcloud iam service-accounts describe terraform-ci-runner@SEED_PROJECT_ID.iam.gserviceaccount.com \
+    --project=SEED_PROJECT_ID \
+    --format="value(email)"
+  ```
+
+  To get `GCP_WIF_PROVIDER`, describe the provider created by `bootstrap/`:
+
+  ```sh
+  gcloud iam workload-identity-pools providers describe github-oidc \
+    --workload-identity-pool=github-actions-pool \
+    --location=global \
+    --project=SEED_PROJECT_ID \
+    --format="value(name)"
+  ```
+
+  Replace `SEED_PROJECT_ID` with the bootstrap `seed_project_id`. Copy the **entire output** into the GitHub Actions repository variable `GCP_WIF_PROVIDER`. It will look like `projects/123456789012/locations/global/workloadIdentityPools/github-actions-pool/providers/github-oidc`; the project number in this returned resource name is expected. The bootstrap currently has no outputs for these values. After authentication, the runner also needs to log in to the Artifact Registry OCI endpoint before Terraform's Helm provider fetches a chart:
+
+  ```sh
+  gcloud auth print-access-token |
+    helm registry login -u oauth2accesstoken --password-stdin https://us-central1-docker.pkg.dev
+  ```
+
+  The WIF setup authenticates the runner; it does **not** automatically grant Artifact Registry access. The current `ci_infra_roles` in `bootstrap/main.tf` does not include Artifact Registry permissions. Add a repository-scoped `roles/artifactregistry.reader` binding for `tf_ci` on the Helm chart repository. If `tf_ci` also creates repositories, grant the required repository-management permission at the narrowest suitable scope. This repository documents the workflow but does not currently contain a GitHub Actions workflow file.
+
+  Terraform can create separate image and chart repositories in each producer project:
+
+  ```hcl
+  resource "google_artifact_registry_repository" "app_images" {
+    location      = var.region
+    repository_id = "app-images"
+    format        = "DOCKER"
+  }
+
+  resource "google_artifact_registry_repository" "helm_charts" {
+    location      = var.region
+    repository_id = "helm-charts"
+    format        = "DOCKER"
+  }
+  ```
+
+  A Helm release can then use an OCI chart from the chart repository (the runner must already be authenticated):
+
+  ```hcl
+  resource "helm_release" "flask_app" {
+    name       = "flask-app"
+    repository = "oci://${var.region}-docker.pkg.dev/${var.project_id}/helm-charts"
+    chart      = "flask-app"
+    version    = var.app_chart_version
+  }
+  ```
+
+  The chart's values should reference an immutable image, preferably by digest, for example:
+
+  ```text
+  us-central1-docker.pkg.dev/PROJECT_ID/app-images/flask-app@sha256:IMAGE_DIGEST
+  ```
+
+  The CI pipeline builds/pushes the image and packages/pushes the chart; Terraform deploys a pinned chart version. When converting the current Terraform-managed Kubernetes resources to a Helm application chart, remove the corresponding direct `kubernetes_*` resources so Terraform and Helm do not both manage the same objects.
+- **Frontend TLS Certificate:** The frontend certificate (`google_compute_ssl_certificate.edge`) is self-signed. Its SANs match the configured hostname(s), but browsers still won't trust its issuer. For a real public service, use a publicly trusted or **Google-managed certificate** (`google_compute_managed_ssl_certificate`) with DNS configured. The current approach is demo-oriented so the stack works out of the box without owning a domain.
 
 ### Why Private Service Connect (PSC) Instead of VPC Peering?
 **VPC Peering** connects two VPCs directly at Layer 3 (IP-level), whereas **PSC** exposes only a single Load Balancer/Service privately across projects:
@@ -347,6 +534,28 @@ By default (`create_project = true`, `enable_apis = true`), Terraform creates **
    terraform init && terraform apply
    ```
    *(Note on `ACCEPT_MANUAL`: Because Project A's ID is already included in Project B's `consumer_accept_lists`, GCP accepts Project A's PSC connection automatically. You can verify the connection status is `ACCEPTED` with `gcloud compute service-attachments describe psc-sa-project-b --region=<REGION> --project=<PROJECT_B_ID>`.)*
+
+### Troubleshooting Helpers
+These read-only `gcloud` commands help inspect the edge-to-producer path. Replace `PROJECT_A`, `PROJECT_B`, and `REGION` with the actual project IDs and the region used by both the PSC NEG and service attachment.
+
+```bash
+# Check host/path routing and the URL map's default backend (global resource).
+gcloud compute url-maps describe edge-https-url-map --global --project=PROJECT_A
+
+# Check Cloud Armor rules and priorities when requests receive 403 responses.
+gcloud compute security-policies describe edge-cloud-armor-policy --project=PROJECT_A
+
+# Inspect the consumer-side PSC NEG and its connection status.
+gcloud compute network-endpoint-groups describe psc-neg-project-b --region=REGION --project=PROJECT_A
+
+# Inspect the producer service attachment, accepted consumers, and PSC connection status.
+gcloud compute service-attachments describe psc-sa-project-b --region=REGION --project=PROJECT_B
+
+# Check whether the producer's internal load balancer considers its GKE NEG backends healthy.
+gcloud compute backend-services get-health bs-ilb-https-project-b --region=REGION --project=PROJECT_B
+```
+
+Use them in that order to narrow down failures: URL-map/Cloud Armor problems are on the edge; a PSC NEG or service-attachment connection problem is between projects; unhealthy backends point to Project B's internal load balancer, GKE NEG endpoints, health check, or firewall configuration.
 
 ### Running Locally from Your PC (If You Have Privileges)
 If you have the required GCP permissions on your personal/admin account and want to run everything directly from your machine:
