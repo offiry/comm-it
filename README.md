@@ -69,8 +69,8 @@ There are **four TLS connections** and **five certificates**: four leaf certific
 
 **Where each certificate is created and who knows the CA:**
 - **Frontend certificate:** created in Project A (`modules/edge-ingress`), self-signed because the demo has no real domain. With a real domain, replace it with a Google-managed certificate.
-- **Internal CA and the three internal leaves:** created in Project B (`modules/producer-platform`). The CA **private key** exists only in Project B's Terraform state.
-- **Project A** reads only the CA's **public certificate** from Project B's remote state (`tls_ca_certificate`) and uses it as its trust anchor. It can verify Project B's load balancer, but it cannot issue certificates.
+- **Internal CA and the three internal leaves:** created in Project B (`modules/producer-platform`). The CA **private key** is stored in Project B's `infra/` Terraform state.
+- **Project A's configuration** uses only the CA's **public certificate** from Project B's remote state (`tls_ca_certificate`) as its trust anchor; no Project A resource holds a private key of Project B. This is a configuration boundary, not an access boundary: `terraform_remote_state` downloads Project B's whole state file, so whoever runs Project A's stack can read everything in it, including the CA and leaf private keys. In this repository one CI identity runs every stack, so the two are the same. To make it a real boundary, publish the CA certificate somewhere Project A can read on its own (for example a Secret Manager secret or a GCS object) and remove Project A's read access to Project B's state.
 - **The `k8s/` stack** reads the NGINX and Flask certificates and the CA certificate from Project B's `infra/` state and stores them as Kubernetes Secrets.
 - **Health checks** (Google probers → NGINX on `443`) use HTTPS but do not verify certificates; Google health checks don't support backend certificate verification.
 
@@ -113,6 +113,8 @@ VPC B allows Project A to call it through **3 layers of explicit permission** in
    - `google_compute_firewall.allow_ilb_and_hc` allows TCP `443` / `8443` to GKE nodes (`target_tags = ["gke-private-node"]`) from:
      - `var.proxy_only_subnet_cidr` (`10.20.16.0/24`) — the Internal HTTPS LB's Envoy proxies
      - `35.191.0.0/16` and `130.211.0.0/22` — GCP health-check probes
+
+> **Separate rule for the GKE control plane (`allow_master_webhook`):** on a private cluster the control plane can only reach nodes on `443` and `10250` by default. `google_compute_firewall.allow_master_webhook` also allows TCP `8443` from `master_ipv4_cidr_block` (`172.16.0.0/28`), because the API server calls the ingress-nginx admission webhook on that port for every Ingress. Without it, the `k8s/` apply times out while creating the Ingress.
 
 > **Key detail:** VPC B's firewall **never** needs to allow Project A's IP range (`10.10.0.0/24`), because GKE pods only ever see traffic coming from VPC B's own Internal LB Envoy proxies (`10.20.16.x`).
 
@@ -295,10 +297,13 @@ Repeat these steps for each new producer:
 5. **Add a keyed backend** to Project A's `psc_backends`, referencing that state output:
    ```hcl
    project-c = {
-     service_attachment = data.terraform_remote_state.project_c.outputs.psc_service_attachment
-     hosts              = ["c.example.com"] # current host-based topology
+     service_attachment   = data.terraform_remote_state.project_c.outputs.psc_service_attachment
+     hosts                = ["c.example.com"] # current host-based topology
+     backend_sni          = data.terraform_remote_state.project_c.outputs.ilb_tls_common_name
+     backend_trust_anchor = data.terraform_remote_state.project_c.outputs.tls_ca_certificate
    }
    ```
+   All four fields are required: `backend_sni` and `backend_trust_anchor` let Project A verify Project C's internal load balancer certificate (hop 2). Project C's `infra/` root must expose the same outputs as Project B's (`ilb_tls_common_name`, `tls_ca_certificate`), and its `ingress_host` must match `c.example.com`.
 
 Then choose one of the two routing models:
 
@@ -478,6 +483,7 @@ PSC Service Attachment ──► Internal HTTPS LB (VPC B)
 | **GKE Control Plane** | `master_ipv4_cidr_block` | `172.16.0.0/28` | Private GKE API server peering range |
 | **Mutual PSC IP (Optional)** | `google_compute_address.outbound_psc_ip` | Static Internal IP | Deterministic IP for outbound PSC endpoints |
 | **Health Checks Firewall** | `allow_ilb_and_hc` | `35.191.0.0/16`, `130.211.0.0/22` | Google Cloud's fixed LB health-check probe ranges |
+| **Control Plane Webhook Firewall** | `allow_master_webhook` | `172.16.0.0/28` → TCP `8443` | Lets the private GKE API server reach the ingress-nginx admission webhook |
 
 ### Why These Specific Ranges & Static IPs Were Chosen
 - **Clean RFC 1918 Separation (`10.10.x` vs `10.20.x` vs `172.16.x`):** Using distinct blocks makes packet captures, firewall rules, and logs immediately readable (`10.10.*` = Edge A, `10.20.*` = Producer B). Even though PSC performs NAT and allows overlapping CIDRs across projects, keeping defaults non-overlapping avoids confusion if VPC Peering or NCC is ever added later.
@@ -611,3 +617,20 @@ Because `*.tfvars` is gitignored, a GitHub Actions workflow does not commit `ter
   - When the pipeline reaches Job 2, GitHub automatically pauses the run and shows a **"Review deployments"** button. A reviewer checks the `plan` output from Job 1 and clicks **Approve and deploy** — only then does `terraform apply` run.
 - **For `dev` / `staging`:**
   - They can use the exact same pipeline, just targeting `environment: dev` (which has **no** Required Reviewers, so `apply` runs immediately without pausing).
+
+---
+
+## 9. Known Limitations (Fine for a Demo, Worth Knowing)
+
+These are deliberate simplifications or open items. None blocks the demo, but each would need attention before real use:
+
+- **Manual NEG wiring:** after the `k8s/` apply, the GKE-created NEG self-links must be copied into `gke_neg_ids` and `infra/` applied again (Deployment Order, step 3).
+- **CI cannot authenticate yet:** the WIF provider in `bootstrap/` only trusts `refs/heads/main`, while the repository works on `develop`, and there is no GitHub Actions workflow file in the repository. Set `allowed_branch_ref` to the branch you deploy from and add a workflow before relying on CI.
+- **Mixed Google provider versions:** `projects/workload-project-b/infra` and `modules/producer-platform` use `hashicorp/google ~> 7.0`, while `bootstrap/`, `projects/edge-project-a` and `projects/workload-project-b/k8s` use `~> 6.0`. Remote state works across them, but one major version everywhere is simpler to maintain.
+- **`outbound_psc_ip` project reference:** `google_compute_address.outbound_psc_ip` in `modules/producer-platform` uses `var.project_id` instead of `local.project_id`, so it has no dependency on the created project. It only matters when `outbound_psc_targets` is set.
+- **Flask pod hardening:** the container runs as root, has no CPU/memory requests or limits, uses the mutable `python:3.12-slim` tag, and installs Flask and Gunicorn with `pip` at every start. A real deployment should build an image in CI and pin it by digest (see Artifact Registry above).
+- **Availability and cluster hardening:** ingress-nginx runs one replica with no PodDisruptionBudget; GKE has no Workload Identity, Shielded/Secure Boot node settings or network policy configured.
+- **No HTTP to HTTPS redirect:** the external load balancer listens only on `443`; plain `http://` requests get no response rather than a redirect.
+- **Unknown hostnames go to Project B:** the edge URL map's default service is Project B, so requests for any hostname reach it. A dedicated not-found backend or a default `404` would be stricter.
+- **`terraform destroy` is blocked by default:** the GKE cluster's `deletion_protection` and the projects' `deletion_policy` both default to preventing deletion. Set them explicitly in disposable environments.
+- **Not yet tested end to end:** whether backend certificate verification through a PSC NEG (hop 2) is accepted only shows on the first `terraform apply` of `projects/edge-project-a` (see the note above).

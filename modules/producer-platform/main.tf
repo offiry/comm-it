@@ -128,6 +128,24 @@ resource "google_compute_firewall" "allow_ilb_and_hc" {
   target_tags = ["gke-private-node"]
 }
 
+# Private GKE: the control plane can only reach nodes on 443 and 10250 by
+# default. The ingress-nginx admission webhook listens on pod port 8443 and the
+# API server calls it for every Ingress (failurePolicy = Fail), so without this
+# rule creating the Ingress times out.
+resource "google_compute_firewall" "allow_master_webhook" {
+  project = local.project_id
+  name    = "${var.vpc_name}-allow-master-webhook"
+  network = google_compute_network.vpc.id
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8443"]
+  }
+
+  source_ranges = [var.master_ipv4_cidr_block]
+  target_tags   = ["gke-private-node"]
+}
+
 # -----------------------------------------------------------------------------
 # Private GKE Cluster
 # -----------------------------------------------------------------------------
