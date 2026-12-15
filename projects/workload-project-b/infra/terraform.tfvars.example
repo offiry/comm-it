@@ -13,3 +13,8 @@ authorized_networks = [
     display_name = "admin-ip"
   }
 ]
+
+# Disposable demo: allow `terraform destroy` to remove the cluster and the project.
+# Keep the defaults (PREVENT / true) for long-lived environments.
+project_deletion_policy = "DELETE"
+gke_deletion_protection = false

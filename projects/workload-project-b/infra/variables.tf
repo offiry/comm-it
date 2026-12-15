@@ -70,3 +70,15 @@ variable "authorized_networks" {
   }))
   default = []
 }
+
+variable "project_deletion_policy" {
+  description = "deletion_policy of Project B when Terraform creates it: PREVENT, ABANDON or DELETE."
+  type        = string
+  default     = "PREVENT"
+}
+
+variable "gke_deletion_protection" {
+  description = "Block terraform destroy of the GKE cluster."
+  type        = bool
+  default     = true
+}

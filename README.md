@@ -120,6 +120,7 @@ VPC B allows Project A to call it through **3 layers of explicit permission** in
 
 ### Edge Security: Cloud Armor WAF & Optional IP Allowlisting (Zscaler / VPN)
 Unlike a L3/L4 VPC firewall (which only checks IPs and ports), **Cloud Armor** is a **Layer 7 Web Application Firewall (WAF)** attached to Project A's External HTTPS Load Balancer (`modules/edge-ingress/main.tf`). It inspects decrypted HTTP/HTTPS requests and drops malicious traffic at the edge before it ever crosses PSC into Project B:
+- **Priority `900` (Unknown Hostnames):** `deny(404)` for any request whose `Host` header is not one of the `psc_backends` hostnames. Without it, the URL map would forward unknown hostnames to `default_backend_key` (Project B). Turn it off with `block_unknown_hosts = false`.
 - **Priority `1000` & `1001` (OWASP WAF Rules):** Preconfigured rules blocking **SQL Injection (`sqli-v33-stable`)** and **Cross-Site Scripting (`xss-v33-stable`)** attacks (`403`).
 - **Priority `2147483646` (Optional IP Allowlist):** Allows `var.allowed_source_ip_ranges` (configured in `projects/edge-project-a/variables.tf`). By default this is `["*"]` (public internet access after WAF inspection, matching the external user in the diagram). To restrict access exclusively to corporate VPN / Zscaler egress IPs, override `allowed_source_ip_ranges = ["<CIDR>"]`.
 - **Priority `2147483647` (Default Deny):** `deny(403)` for any source IP not matched by `allowed_source_ip_ranges`.
@@ -298,12 +299,12 @@ Repeat these steps for each new producer:
    ```hcl
    project-c = {
      service_attachment   = data.terraform_remote_state.project_c.outputs.psc_service_attachment
-     hosts                = ["c.example.com"] # current host-based topology
+     hosts                = [data.terraform_remote_state.project_c.outputs.ilb_tls_common_name] # e.g. c.example.com
      backend_sni          = data.terraform_remote_state.project_c.outputs.ilb_tls_common_name
      backend_trust_anchor = data.terraform_remote_state.project_c.outputs.tls_ca_certificate
    }
    ```
-   All four fields are required: `backend_sni` and `backend_trust_anchor` let Project A verify Project C's internal load balancer certificate (hop 2). Project C's `infra/` root must expose the same outputs as Project B's (`ilb_tls_common_name`, `tls_ca_certificate`), and its `ingress_host` must match `c.example.com`.
+   All four fields are required: `backend_sni` and `backend_trust_anchor` let Project A verify Project C's internal load balancer certificate (hop 2). Project C's `infra/` root must expose the same outputs as Project B's (`ilb_tls_common_name`, `tls_ca_certificate`). The hostname is set once, as Project C's `ingress_host` (for example `c.example.com`), and Project A reads it from state, so the edge host rule, the frontend certificate SAN, the backend SNI and the producer certificates cannot drift apart.
 
 Then choose one of the two routing models:
 
@@ -563,6 +564,18 @@ By default (`create_project = true`, `enable_apis = true`), Terraform creates **
    ```
    *(Note on `ACCEPT_MANUAL`: Because Project A's ID is already included in Project B's `consumer_accept_lists`, GCP accepts Project A's PSC connection automatically. You can verify the connection status is `ACCEPTED` with `gcloud compute service-attachments describe psc-sa-project-b --region=<REGION> --project=<PROJECT_B_ID>`.)*
 
+### Hostname: Set Once in Project B
+The public hostname is set once, as `ingress_host` in `projects/workload-project-b/infra` (default `b.example.com`). Project B uses it for the internal load balancer and NGINX certificates, and Project A reads it from Project B's state (`ilb_tls_common_name`) for its host rule, frontend certificate and backend SNI. The `k8s/` stack reads it from the same output for the Ingress rule.
+
+### Teardown (`terraform destroy`)
+By default the projects (`project_deletion_policy = "PREVENT"`) and the GKE cluster (`gke_deletion_protection = true`) refuse to be destroyed. The example `terraform.tfvars` files set `"DELETE"` and `false` for a disposable demo; if you started with the defaults, change them and run `terraform apply` once before destroying. Destroy in reverse order:
+1. `projects/edge-project-a`: `terraform destroy`.
+2. `projects/workload-project-b/infra`: set `gke_neg_ids = []` and `terraform apply`, so the internal load balancer stops using the GKE NEGs.
+3. `projects/workload-project-b/k8s`: `terraform destroy`. GKE then deletes the NEGs it created, because nothing uses them any more.
+4. `projects/workload-project-b/infra`: `terraform destroy`.
+
+Skipping step 2 can leave GKE-created NEGs behind, which then block deleting VPC B when the project itself is not deleted. This order has not been run against a live deployment.
+
 ### Troubleshooting Helpers
 These read-only `gcloud` commands help inspect the edge-to-producer path. Replace `PROJECT_A`, `PROJECT_B`, and `REGION` with the actual project IDs and the region used by both the PSC NEG and service attachment.
 
@@ -631,6 +644,4 @@ These are deliberate simplifications or open items. None blocks the demo, but ea
 - **Flask pod hardening:** the container runs as root, has no CPU/memory requests or limits, uses the mutable `python:3.12-slim` tag, and installs Flask and Gunicorn with `pip` at every start. A real deployment should build an image in CI and pin it by digest (see Artifact Registry above).
 - **Availability and cluster hardening:** ingress-nginx runs one replica with no PodDisruptionBudget; GKE has no Workload Identity, Shielded/Secure Boot node settings or network policy configured.
 - **No HTTP to HTTPS redirect:** the external load balancer listens only on `443`; plain `http://` requests get no response rather than a redirect.
-- **Unknown hostnames go to Project B:** the edge URL map's default service is Project B, so requests for any hostname reach it. A dedicated not-found backend or a default `404` would be stricter.
-- **`terraform destroy` is blocked by default:** the GKE cluster's `deletion_protection` and the projects' `deletion_policy` both default to preventing deletion. Set them explicitly in disposable environments.
 - **Not yet tested end to end:** whether backend certificate verification through a PSC NEG (hop 2) is accepted only shows on the first `terraform apply` of `projects/edge-project-a` (see the note above).

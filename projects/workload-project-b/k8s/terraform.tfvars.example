@@ -1,3 +1,2 @@
 state_bucket = "my-org-tf-state"
 region       = "us-central1"
-ingress_host = "b.example.com"

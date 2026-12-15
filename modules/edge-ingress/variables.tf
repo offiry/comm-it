@@ -27,8 +27,19 @@ variable "folder_id" {
   default     = null
 }
 
+variable "project_deletion_policy" {
+  description = "deletion_policy of the created project: PREVENT (terraform destroy fails), ABANDON (removed from state only) or DELETE (project is deleted). Use DELETE for disposable demo environments."
+  type        = string
+  default     = "PREVENT"
+
+  validation {
+    condition     = contains(["PREVENT", "ABANDON", "DELETE"], var.project_deletion_policy)
+    error_message = "project_deletion_policy must be PREVENT, ABANDON or DELETE."
+  }
+}
+
 variable "enable_apis" {
-  description = "Enable required GCP APIs (compute.googleapis.com) as code."
+  description = "Enable required GCP APIs (Compute, Certificate Manager, Network Security) as code."
   type        = bool
   default     = true
 }
@@ -100,4 +111,16 @@ variable "allowed_source_ip_ranges" {
   description = "Source IP CIDRs allowed by Cloud Armor (defaults to ['*'] for public WAF; set to corporate/Zscaler CIDRs to restrict)."
   type        = list(string)
   default     = ["*"]
+}
+
+variable "block_unknown_hosts" {
+  description = "Return 404 at Cloud Armor for requests whose Host header is not in any psc_backends hosts (otherwise the URL map sends them to default_backend_key)."
+  type        = bool
+  default     = true
+}
+
+variable "unknown_host_rule_priority" {
+  description = "Cloud Armor priority of the unknown-host rule. Must not collide with cloud_armor_rules priorities."
+  type        = number
+  default     = 900
 }

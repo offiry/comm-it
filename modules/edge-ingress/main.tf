@@ -9,6 +9,7 @@ resource "google_project" "this" {
   org_id              = var.org_id
   folder_id           = var.folder_id
   auto_create_network = false
+  deletion_policy     = var.project_deletion_policy
 }
 
 locals {
@@ -87,6 +88,13 @@ resource "google_network_security_backend_authentication_config" "psc" {
 # -----------------------------------------------------------------------------
 # Cloud Armor WAF Policy
 # -----------------------------------------------------------------------------
+locals {
+  # Every hostname served by a producer. "." is written as "[.]" so the regex
+  # needs no backslash escaping inside the Cloud Armor expression string.
+  known_hosts       = distinct([for h in flatten([for b in values(var.psc_backends) : b.hosts]) : lower(h)])
+  known_hosts_regex = "^(${join("|", [for h in local.known_hosts : replace(h, ".", "[.]")])})(:443)?$"
+}
+
 resource "google_compute_security_policy" "cloud_armor" {
   project     = local.project_id
   name        = "edge-cloud-armor-policy"
@@ -104,6 +112,23 @@ resource "google_compute_security_policy" "cloud_armor" {
       match {
         expr {
           expression = rule.value.expression
+        }
+      }
+    }
+  }
+
+  # The URL map sends any unmatched hostname to default_backend_key. This rule
+  # answers 404 for hostnames no producer serves instead of forwarding them.
+  dynamic "rule" {
+    for_each = var.block_unknown_hosts ? [1] : []
+    content {
+      action      = "deny(404)"
+      priority    = var.unknown_host_rule_priority
+      description = "Return 404 for hostnames not configured in psc_backends"
+
+      match {
+        expr {
+          expression = "!request.headers['host'].lower().matches('${local.known_hosts_regex}')"
         }
       }
     }

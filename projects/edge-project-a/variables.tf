@@ -43,3 +43,9 @@ variable "allowed_source_ip_ranges" {
   type        = list(string)
   default     = ["*"]
 }
+
+variable "project_deletion_policy" {
+  description = "deletion_policy of Project A when Terraform creates it: PREVENT, ABANDON or DELETE."
+  type        = string
+  default     = "PREVENT"
+}

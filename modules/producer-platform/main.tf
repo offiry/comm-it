@@ -22,6 +22,7 @@ resource "google_project" "this" {
   org_id              = var.org_id
   folder_id           = var.folder_id
   auto_create_network = false
+  deletion_policy     = var.project_deletion_policy
 }
 
 locals {
@@ -159,6 +160,7 @@ resource "google_container_cluster" "primary" {
 
   remove_default_node_pool = true
   initial_node_count       = 1
+  deletion_protection      = var.gke_deletion_protection
 
   ip_allocation_policy {
     cluster_secondary_range_name  = "gke-pods"
