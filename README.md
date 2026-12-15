@@ -390,6 +390,16 @@ PSC Service Attachment ──► Internal HTTPS LB (VPC B)
 - **Operational Complexity:** Every producer VPC requires 2 dedicated special-purpose subnets (`REGIONAL_MANAGED_PROXY` and `PRIVATE_SERVICE_CONNECT`), and TLS certificates must be managed/rotated at every hop.
 
 ### Demo-Oriented Choices vs. Real `dev`/`staging`/`prod`
+- **Trusted certificate verification (future production update):** the current demo uses a self-signed frontend certificate and an internal demo CA. The verification sequence remains the same with publicly trusted certificates; only the trust source changes:
+
+  | Hop | TLS client | Server certificate | SNI / SAN check | CA trust source |
+  |---|---|---|---|---|
+  | **1** | Browser / user | Project A public frontend certificate | SNI and SAN must match `b.example.com` | Browser or OS public root store |
+  | **2** | Project A external LB | Project B internal LB certificate | SNI and SAN must match `b.example.com` | Public roots for a public certificate, or the private PKI trust config for an internal certificate |
+  | **3** | Project B internal LB | NGINX Ingress certificate | SNI and SAN must match `b.example.com` | Public roots or the private PKI trust config |
+  | **4** | NGINX Ingress | Flask certificate | SNI and SAN must match `flask-https-app.app-https.svc.cluster.local` | Public roots or the private PKI trust config |
+
+  A publicly trusted certificate does not make SNI or SAN validation redundant. The client still verifies that the requested hostname matches the certificate's SAN and that the certificate chain terminates at a trusted CA. The difference is that a public certificate uses the client's built-in public root store, while the internal hops may use an explicitly configured private trust anchor. For production, use a Google-managed or other publicly trusted certificate for the frontend and a managed private PKI for internal certificates; do not store the CA private key in Terraform state.
 - **Ingress NGINX and Gateway API (current plus future migration):** The current implementation deliberately keeps ingress-nginx for compatibility and pins chart `4.11.5`, which contains the CVE-2025-1974 fixes. Ingress NGINX was retired in March 2026 and no longer receives fixes, so this is not a long-term production controller. A future migration should replace it with GKE Gateway API and a maintained Gateway controller, move the standalone NEG/route integration to the Gateway implementation, and retain the existing internal load-balancer/backend certificate verification. The repository documents the target migration but does not yet implement it.
 - **Artifact Registry for app images and Helm charts (proposed; not implemented):** The current `modules/k8s-https-workload/main.tf` runs `python:3.12-slim`, installs Flask/Gunicorn when the Pod starts, and downloads `ingress-nginx` from its upstream Helm repository. A production design should build and publish immutable artifacts in CI, then deploy them from Artifact Registry:
 
@@ -450,7 +460,7 @@ PSC Service Attachment ──► Internal HTTPS LB (VPC B)
     helm registry login -u oauth2accesstoken --password-stdin https://us-central1-docker.pkg.dev
   ```
 
-  The WIF setup authenticates the runner; it does **not** automatically grant Artifact Registry access. The current `ci_infra_roles` in `bootstrap/main.tf` does not include Artifact Registry permissions. Add a repository-scoped `roles/artifactregistry.reader` binding for `tf_ci` on the Helm chart repository. If `tf_ci` also creates repositories, grant the required repository-management permission at the narrowest suitable scope. This repository documents the workflow but does not currently contain a GitHub Actions workflow file.
+  The WIF setup authenticates the runner; it does **not** automatically grant Artifact Registry access. The current `ci_infra_roles` in `bootstrap/main.tf` does not include Artifact Registry permissions. Add a repository-scoped `roles/artifactregistry.reader` binding for `tf_ci` on the Helm chart repository. If `tf_ci` also creates repositories, grant the required repository-management permission at the narrowest suitable scope. The repository currently has only a static `terraform-checks.yml` workflow; a deploy workflow with WIF and Artifact Registry access is still required.
 
   Terraform can create separate image and chart repositories in each producer project:
 
