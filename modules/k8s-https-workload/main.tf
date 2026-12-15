@@ -21,11 +21,12 @@ resource "helm_release" "ingress_nginx" {
         service = {
           type = "ClusterIP"
           annotations = {
-            "cloud.google.com/neg" = {
+            # Annotation values must be strings: GKE expects this one as JSON text
+            "cloud.google.com/neg" = jsonencode({
               exposed_ports = {
                 "443" = {}
               }
-            }
+            })
           }
         }
       }
@@ -47,7 +48,7 @@ resource "kubernetes_secret" "app_tls" {
   data = {
     "tls.crt" = var.app_tls_certificate
     "tls.key" = var.app_tls_private_key
-    "ca.crt"  = var.app_tls_certificate
+    "ca.crt"  = var.app_tls_ca
   }
 }
 

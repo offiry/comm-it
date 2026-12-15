@@ -50,8 +50,8 @@ Project C is illustrative of a future producer; the current repository contains 
 | Hop | From → To | Mechanism |
 |---|---|---|
 | **1** | External User → External LB | `google_compute_target_https_proxy` with a certificate for the configured frontend hostname (currently `b.example.com`; `api.example.com` in the proposed alternative), protected by Cloud Armor |
-| **2** | External LB → PSC → Internal LB | External `google_compute_backend_service` sets `protocol = "HTTPS"` and verifies the producer ILB certificate with SNI, SAN, and a Certificate Manager trust anchor |
-| **3** | Internal LB → GKE NGINX Ingress | Regional `google_compute_region_backend_service` (`INTERNAL_MANAGED`) sets `protocol = "HTTPS"` and verifies the NGINX certificate with SNI, SAN, and a Certificate Manager trust anchor |
+| **2** | External LB → PSC → Internal LB | External `google_compute_backend_service` sets `protocol = "HTTPS"` and verifies the producer ILB certificate with SNI, SAN, and a global Certificate Manager trust config whose anchor is Project B's internal demo CA |
+| **3** | Internal LB → GKE NGINX Ingress | Regional `google_compute_region_backend_service` (`INTERNAL_MANAGED`) sets `protocol = "HTTPS"` and verifies the NGINX certificate with SNI, SAN, and a **regional** Certificate Manager trust config and backend authentication config (regional internal load balancers require regional resources) anchored on the internal demo CA |
 | **4** | NGINX Ingress → Flask Pod | `kubernetes_ingress_v1` sets `backend-protocol: "HTTPS"` and enables `proxy-ssl-verify`; NGINX verifies the Flask certificate before forwarding to Gunicorn on port `8443` |
 
 In the current implementation, the hostname distinguishes producers. In the proposed alternative, all producers share `api.example.com` and the edge URL map selects a producer using the path prefix.
@@ -429,6 +429,8 @@ PSC Service Attachment ──► Internal HTTPS LB (VPC B)
   ```
 
   The CI pipeline builds/pushes the image and packages/pushes the chart; Terraform deploys a pinned chart version. When converting the current Terraform-managed Kubernetes resources to a Helm application chart, remove the corresponding direct `kubernetes_*` resources so Terraform and Helm do not both manage the same objects.
+- **Internal certificates (demo CA):** `modules/producer-platform` creates a small private CA with the `tls` provider and signs two leaf certificates with it: one for the internal load balancer (hop 2) and one shared by NGINX Ingress and Flask (hops 3 and 4). Google Cloud backend authenticated TLS requires the trust anchor to be a CA certificate and the certificate a backend presents to be a non-CA leaf, so self-signed leaf certificates cannot be used as trust anchors. The CA private key lives in Terraform state; in production, use Certificate Authority Service or cert-manager instead.
+- **Backend verification through PSC (verify on first deploy):** Google's documentation does not state explicitly whether backend authenticated TLS is supported when the backend is a Private Service Connect NEG. If `terraform apply` in `projects/edge-project-a` rejects the `tls_settings.authentication_config` on `bs-psc-*`, remove that block: hop 2 then stays encrypted with TLS 1.2+ but is not certificate-verified.
 - **Frontend TLS Certificate:** The frontend certificate (`google_compute_ssl_certificate.edge`) is self-signed. Its SANs match the configured hostname(s), but browsers still won't trust its issuer. For a real public service, use a publicly trusted or **Google-managed certificate** (`google_compute_managed_ssl_certificate`) with DNS configured. The current approach is demo-oriented so the stack works out of the box without owning a domain.
 
 ### Why Private Service Connect (PSC) Instead of VPC Peering?

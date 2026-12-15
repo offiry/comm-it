@@ -33,3 +33,9 @@ variable "app_tls_private_key" {
   type        = string
   sensitive   = true
 }
+
+variable "app_tls_ca" {
+  description = "PEM certificate of the CA that signed app_tls_certificate; NGINX uses it to verify the Flask certificate."
+  type        = string
+  sensitive   = true
+}

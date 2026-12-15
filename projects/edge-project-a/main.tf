@@ -26,7 +26,7 @@ module "edge_ingress" {
       service_attachment   = data.terraform_remote_state.project_b.outputs.psc_service_attachment
       hosts                = ["b.example.com"]
       backend_sni          = data.terraform_remote_state.project_b.outputs.ilb_tls_common_name
-      backend_trust_anchor = data.terraform_remote_state.project_b.outputs.ilb_tls_certificate
+      backend_trust_anchor = data.terraform_remote_state.project_b.outputs.tls_ca_certificate
     }
   }
 }

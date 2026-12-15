@@ -29,9 +29,9 @@ output "gke_zone_or_region" {
   value       = google_container_cluster.primary.location
 }
 
-output "ilb_tls_certificate" {
-  description = "PEM certificate presented by the producer internal HTTPS load balancer."
-  value       = tls_self_signed_cert.ilb.cert_pem
+output "tls_ca_certificate" {
+  description = "PEM certificate of the internal demo CA that signs the ILB and application certificates (trust anchor for backend TLS verification)."
+  value       = tls_self_signed_cert.ca.cert_pem
   sensitive   = true
 }
 
@@ -41,13 +41,13 @@ output "ilb_tls_common_name" {
 }
 
 output "app_tls_certificate" {
-  description = "PEM certificate presented by the Flask application."
-  value       = tls_self_signed_cert.app.cert_pem
+  description = "PEM leaf certificate presented by NGINX Ingress and the Flask application (signed by the internal demo CA)."
+  value       = tls_locally_signed_cert.app.cert_pem
   sensitive   = true
 }
 
 output "app_tls_private_key" {
-  description = "PEM private key for the Flask application certificate."
+  description = "PEM private key for the application certificate."
   value       = tls_private_key.app.private_key_pem
   sensitive   = true
 }

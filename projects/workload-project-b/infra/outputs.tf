@@ -23,3 +23,26 @@ output "gke_ca_certificate" {
   value       = module.producer_platform.gke_ca_certificate
   sensitive   = true
 }
+
+output "tls_ca_certificate" {
+  description = "Internal demo CA certificate, read by edge-project-a (backend trust anchor) and k8s/ (NGINX proxy-ssl-verify)."
+  value       = module.producer_platform.tls_ca_certificate
+  sensitive   = true
+}
+
+output "ilb_tls_common_name" {
+  description = "SNI/SAN name of the producer internal load balancer certificate, read by edge-project-a."
+  value       = module.producer_platform.ilb_tls_common_name
+}
+
+output "app_tls_certificate" {
+  description = "Application leaf certificate, read by k8s/."
+  value       = module.producer_platform.app_tls_certificate
+  sensitive   = true
+}
+
+output "app_tls_private_key" {
+  description = "Application private key, read by k8s/."
+  value       = module.producer_platform.app_tls_private_key
+  sensitive   = true
+}

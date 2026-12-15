@@ -203,12 +203,42 @@ resource "google_container_node_pool" "primary_nodes" {
 # -----------------------------------------------------------------------------
 # Regional Internal HTTPS Load Balancer (INTERNAL_MANAGED)
 # -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Private demo CA: signs the ILB and NGINX/Flask certificates so each backend
+# hop can verify the next one. GCP backend authenticated TLS requires the trust
+# anchor to be a CA certificate and the served certificate to be a non-CA leaf.
+# -----------------------------------------------------------------------------
+resource "tls_private_key" "ca" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "ca" {
+  private_key_pem = tls_private_key.ca.private_key_pem
+
+  subject {
+    common_name  = "${var.project_name} internal demo CA"
+    organization = "Producer Internal CA"
+  }
+
+  is_ca_certificate     = true
+  validity_period_hours = 8760
+
+  allowed_uses = [
+    "cert_signing",
+    "crl_signing",
+    "digital_signature",
+    "server_auth",
+  ]
+}
+
+# Leaf certificate served by NGINX Ingress (hop 3) and by Flask (hop 4)
 resource "tls_private_key" "app" {
   algorithm = "RSA"
   rsa_bits  = 2048
 }
 
-resource "tls_self_signed_cert" "app" {
+resource "tls_cert_request" "app" {
   private_key_pem = tls_private_key.app.private_key_pem
 
   subject {
@@ -220,8 +250,14 @@ resource "tls_self_signed_cert" "app" {
     var.ilb_tls_common_name,
     "flask-https-app.app-https.svc.cluster.local",
   ]
+}
+
+resource "tls_locally_signed_cert" "app" {
+  cert_request_pem   = tls_cert_request.app.cert_request_pem
+  ca_private_key_pem = tls_private_key.ca.private_key_pem
+  ca_cert_pem        = tls_self_signed_cert.ca.cert_pem
+
   validity_period_hours = 8760
-  is_ca_certificate     = true
 
   allowed_uses = [
     "key_encipherment",
@@ -230,15 +266,17 @@ resource "tls_self_signed_cert" "app" {
   ]
 }
 
+# Regional internal Application Load Balancers need a regional trust config
+# and backend authentication config (not global).
 resource "google_certificate_manager_trust_config" "ilb" {
   project     = local.project_id
   name        = "ilb-backend-trust"
-  location    = "global"
-  description = "Trust anchor for the NGINX Ingress certificate"
+  location    = var.region
+  description = "Trust anchor (internal demo CA) for the NGINX Ingress certificate"
 
   trust_stores {
     trust_anchors {
-      pem_certificate = tls_self_signed_cert.app.cert_pem
+      pem_certificate = tls_self_signed_cert.ca.cert_pem
     }
   }
 
@@ -248,7 +286,7 @@ resource "google_certificate_manager_trust_config" "ilb" {
 resource "google_network_security_backend_authentication_config" "ilb" {
   project          = local.project_id
   name             = "ilb-backend-auth"
-  location         = "global"
+  location         = var.region
   description      = "Backend TLS verification for NGINX Ingress"
   well_known_roots = "NONE"
   trust_config     = google_certificate_manager_trust_config.ilb.id
@@ -313,7 +351,8 @@ resource "tls_private_key" "ilb" {
   rsa_bits  = 2048
 }
 
-resource "tls_self_signed_cert" "ilb" {
+# Leaf certificate served by the internal load balancer (hop 2), signed by the demo CA
+resource "tls_cert_request" "ilb" {
   private_key_pem = tls_private_key.ilb.private_key_pem
 
   subject {
@@ -321,7 +360,14 @@ resource "tls_self_signed_cert" "ilb" {
     organization = "Producer ILB"
   }
 
-  dns_names             = [var.ilb_tls_common_name]
+  dns_names = [var.ilb_tls_common_name]
+}
+
+resource "tls_locally_signed_cert" "ilb" {
+  cert_request_pem   = tls_cert_request.ilb.cert_request_pem
+  ca_private_key_pem = tls_private_key.ca.private_key_pem
+  ca_cert_pem        = tls_self_signed_cert.ca.cert_pem
+
   validity_period_hours = 8760
 
   allowed_uses = [
@@ -336,7 +382,7 @@ resource "google_compute_region_ssl_certificate" "ilb" {
   region      = var.region
   name_prefix = "ilb-https-cert-"
   private_key = tls_private_key.ilb.private_key_pem
-  certificate = tls_self_signed_cert.ilb.cert_pem
+  certificate = tls_locally_signed_cert.ilb.cert_pem
 
   depends_on = [google_project_service.apis]
 
