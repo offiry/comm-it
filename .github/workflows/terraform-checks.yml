@@ -1,0 +1,51 @@
+# Static checks only: formatting and `terraform validate` on every stack.
+# No GCP credentials are used and nothing is planned or applied, so this runs
+# on every push and pull request. The result shows as a check mark next to the
+# latest commit on the repository's main page.
+name: Terraform checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: 1.14.3
+
+jobs:
+  fmt:
+    name: terraform fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      - run: terraform fmt -check -recursive
+
+  validate:
+    name: terraform validate (${{ matrix.stack }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stack:
+          - bootstrap
+          - projects/edge-project-a
+          - projects/workload-project-b/infra
+          - projects/workload-project-b/k8s
+    defaults:
+      run:
+        working-directory: ${{ matrix.stack }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      # -backend=false: no state bucket or credentials needed.
+      # -lockfile=readonly: fail if the committed lock file doesn't match.
+      - run: terraform init -backend=false -lockfile=readonly -input=false
+      - run: terraform validate
