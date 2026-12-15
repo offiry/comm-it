@@ -27,16 +27,6 @@ variable "folder_id" {
   default     = null
 }
 
-variable "project_deletion_policy" {
-  description = "deletion_policy of the created project: PREVENT (terraform destroy fails), ABANDON (removed from state only) or DELETE (project is deleted). Use DELETE for disposable demo environments."
-  type        = string
-  default     = "PREVENT"
-
-  validation {
-    condition     = contains(["PREVENT", "ABANDON", "DELETE"], var.project_deletion_policy)
-    error_message = "project_deletion_policy must be PREVENT, ABANDON or DELETE."
-  }
-}
 
 variable "enable_apis" {
   description = "Enable required GCP APIs (Compute, Certificate Manager, Network Security) as code."

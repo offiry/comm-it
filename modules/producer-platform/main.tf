@@ -22,7 +22,9 @@ resource "google_project" "this" {
   org_id              = var.org_id
   folder_id           = var.folder_id
   auto_create_network = false
-  deletion_policy     = var.project_deletion_policy
+  # No destroy protection in modules: dev/staging/prod are protected by the
+  # CI/CD layer (GitHub Actions environments, required reviewers for prod).
+  deletion_policy = "DELETE"
 }
 
 locals {
@@ -160,7 +162,9 @@ resource "google_container_cluster" "primary" {
 
   remove_default_node_pool = true
   initial_node_count       = 1
-  deletion_protection      = var.gke_deletion_protection
+  # Provider default is true; disabled here for the same reason as the project
+  # deletion_policy: destroy is gated by the CI/CD pipeline, not the module.
+  deletion_protection = false
 
   ip_allocation_policy {
     cluster_secondary_range_name  = "gke-pods"

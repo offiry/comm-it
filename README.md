@@ -217,6 +217,7 @@ With **`for_each`**, resources are keyed by stable strings (`["project-b"]`, `["
     - **All environments (`dev`, `staging`, `prod`)** are protected by the **CI/CD & IAM layer** (keyless WIF, PR reviews, and no manual `terraform apply` from human laptops).
     - **`dev` / `staging` / sandboxes:** Call the shared `modules/` without `prevent_destroy` and allow automated `apply`/`destroy` in CI so ephemeral environments can be torn down cleanly to save cost.
     - **`prod`:** Adds **stricter CI/CD gates** (branch protection on `main`, required manual approval before `apply`, and `destroy` blocked/gated in the pipeline), while `prevent_destroy = true` is reserved for non-ephemeral singletons like `bootstrap/main.tf`.
+  - **Same rule for GCP-side delete protection:** the modules are ephemeral building blocks, so they also turn off the provider's own delete guards: `google_project` uses `deletion_policy = "DELETE"` (the provider default is `PREVENT`) and `google_container_cluster` uses `deletion_protection = false` (the provider default is `true`). Whether an environment may be destroyed is decided by the pipeline (see [Running via GitHub Actions](#running-via-github-actions-cicd)), not by the module.
 - **`ignore_changes = [node_pool, initial_node_count]`** on `google_container_cluster`:
   - **Why `node_pool`:** `node_pool` is a built-in attribute of `google_container_cluster` in the GCP provider schema, which we intentionally omit from the cluster block because `google_container_node_pool.primary_nodes` manages the real node pool separately:
     - **1st `apply`:** `google_container_cluster.primary` finishes with `node_pool = []` (after `remove_default_node_pool = true`), and then `google_container_node_pool.primary_nodes` creates `primary-pool`.
@@ -568,7 +569,7 @@ By default (`create_project = true`, `enable_apis = true`), Terraform creates **
 The public hostname is set once, as `ingress_host` in `projects/workload-project-b/infra` (default `b.example.com`). Project B uses it for the internal load balancer and NGINX certificates, and Project A reads it from Project B's state (`ilb_tls_common_name`) for its host rule, frontend certificate and backend SNI. The `k8s/` stack reads it from the same output for the Ingress rule.
 
 ### Teardown (`terraform destroy`)
-By default the projects (`project_deletion_policy = "PREVENT"`) and the GKE cluster (`gke_deletion_protection = true`) refuse to be destroyed. The example `terraform.tfvars` files set `"DELETE"` and `false` for a disposable demo; if you started with the defaults, change them and run `terraform apply` once before destroying. Destroy in reverse order:
+The modules do not block `terraform destroy` (the projects use `deletion_policy = "DELETE"` and the GKE cluster `deletion_protection = false`); protection comes from the CI/CD pipeline, where `destroy` runs as a gated job and needs reviewer approval in `prod`. Destroy in reverse order:
 1. `projects/edge-project-a`: `terraform destroy`.
 2. `projects/workload-project-b/infra`: set `gke_neg_ids = []` and `terraform apply`, so the internal load balancer stops using the GKE NEGs.
 3. `projects/workload-project-b/k8s`: `terraform destroy`. GKE then deletes the NEGs it created, because nothing uses them any more.
@@ -630,6 +631,12 @@ Because `*.tfvars` is gitignored, a GitHub Actions workflow does not commit `ter
   - When the pipeline reaches Job 2, GitHub automatically pauses the run and shows a **"Review deployments"** button. A reviewer checks the `plan` output from Job 1 and clicks **Approve and deploy** — only then does `terraform apply` run.
 - **For `dev` / `staging`:**
   - They can use the exact same pipeline, just targeting `environment: dev` (which has **no** Required Reviewers, so `apply` runs immediately without pausing).
+
+#### How `terraform destroy` Is Protected
+The modules contain no destroy protection (see [Where `lifecycle` Blocks Are Used](#where-lifecycle-blocks-are-used)), so the pipeline is the guard for `dev`, `staging` and `prod`:
+- **Only the pipeline can destroy:** human accounts get no write access to the state bucket or deployment roles, so `destroy` cannot run from a laptop. It runs as a separate, manually started job (`workflow_dispatch`) in the same workflow, with the target environment as an input.
+- **The destroy job uses the same GitHub Environment** as `apply` (`dev`, `staging` or `production`). In `production`, Required Reviewers must approve the run before the job starts, exactly as for `apply`; `dev` and `staging` run without a pause.
+- **Branch protection** on the deployment branch limits who can change the workflow itself, so the gate cannot be removed in the same change that uses it.
 
 ---
 

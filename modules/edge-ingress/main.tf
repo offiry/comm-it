@@ -9,7 +9,9 @@ resource "google_project" "this" {
   org_id              = var.org_id
   folder_id           = var.folder_id
   auto_create_network = false
-  deletion_policy     = var.project_deletion_policy
+  # No destroy protection in modules: dev/staging/prod are protected by the
+  # CI/CD layer (GitHub Actions environments, required reviewers for prod).
+  deletion_policy = "DELETE"
 }
 
 locals {

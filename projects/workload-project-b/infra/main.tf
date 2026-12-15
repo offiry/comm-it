@@ -18,6 +18,4 @@ module "producer_platform" {
   enable_private_endpoint = var.enable_private_endpoint
   authorized_networks     = var.authorized_networks
   ilb_tls_common_name     = var.ingress_host
-  project_deletion_policy = var.project_deletion_policy
-  gke_deletion_protection = var.gke_deletion_protection
 }

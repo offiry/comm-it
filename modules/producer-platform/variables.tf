@@ -27,16 +27,6 @@ variable "folder_id" {
   default     = null
 }
 
-variable "project_deletion_policy" {
-  description = "deletion_policy of the created project: PREVENT (terraform destroy fails), ABANDON (removed from state only) or DELETE (project is deleted). Use DELETE for disposable demo environments."
-  type        = string
-  default     = "PREVENT"
-
-  validation {
-    condition     = contains(["PREVENT", "ABANDON", "DELETE"], var.project_deletion_policy)
-    error_message = "project_deletion_policy must be PREVENT, ABANDON or DELETE."
-  }
-}
 
 variable "enable_apis" {
   description = "Enable required GCP APIs (Compute, GKE, IAM, Certificate Manager, Network Security) as code."
@@ -103,11 +93,6 @@ variable "enable_private_endpoint" {
   default     = true
 }
 
-variable "gke_deletion_protection" {
-  description = "Block terraform destroy of the GKE cluster. Set false for disposable demo environments (it must be applied as false before destroying)."
-  type        = bool
-  default     = true
-}
 
 variable "authorized_networks" {
   description = "CIDR blocks allowed to reach the GKE control plane. Empty by default (deny public); supply your admin/CI CIDRs."
