@@ -2,12 +2,13 @@
 # Optional GCP Project Creation & API Enablement
 # -----------------------------------------------------------------------------
 resource "google_project" "this" {
-  count           = var.create_project ? 1 : 0
-  name            = var.project_id
-  project_id      = var.project_id
-  billing_account = var.billing_account
-  org_id          = var.org_id
-  folder_id       = var.folder_id
+  count               = var.create_project ? 1 : 0
+  name                = var.project_id
+  project_id          = var.project_id
+  billing_account     = var.billing_account
+  org_id              = var.org_id
+  folder_id           = var.folder_id
+  auto_create_network = false
 }
 
 locals {
@@ -15,7 +16,11 @@ locals {
 }
 
 resource "google_project_service" "apis" {
-  for_each           = var.enable_apis ? toset(["compute.googleapis.com"]) : toset([])
+  for_each = var.enable_apis ? toset([
+    "certificatemanager.googleapis.com",
+    "compute.googleapis.com",
+    "networksecurity.googleapis.com",
+  ]) : toset([])
   project            = local.project_id
   service            = each.value
   disable_on_destroy = false
@@ -38,6 +43,45 @@ resource "google_compute_subnetwork" "edge_subnet" {
   ip_cidr_range = var.subnet_cidr
   region        = var.region
   network       = google_compute_network.vpc_a.id
+}
+
+resource "google_compute_ssl_policy" "edge" {
+  project         = local.project_id
+  name            = "edge-https-tls-policy"
+  profile         = "MODERN"
+  min_tls_version = "TLS_1_2"
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_certificate_manager_trust_config" "psc" {
+  for_each = var.psc_backends
+
+  project     = local.project_id
+  name        = "psc-trust-${each.key}"
+  location    = "global"
+  description = "Trust anchor for the producer ILB certificate"
+
+  trust_stores {
+    trust_anchors {
+      pem_certificate = each.value.backend_trust_anchor
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_network_security_backend_authentication_config" "psc" {
+  for_each = var.psc_backends
+
+  project          = local.project_id
+  name             = "psc-auth-${each.key}"
+  location         = "global"
+  description      = "Backend TLS verification for the producer ILB"
+  well_known_roots = "NONE"
+  trust_config     = google_certificate_manager_trust_config.psc[each.key].id
+
+  depends_on = [google_project_service.apis]
 }
 
 # -----------------------------------------------------------------------------
@@ -121,6 +165,14 @@ resource "google_compute_backend_service" "psc" {
   protocol        = "HTTPS"
   security_policy = google_compute_security_policy.cloud_armor.id
 
+  tls_settings {
+    sni = var.psc_backends[each.key].backend_sni
+    subject_alt_names {
+      dns_name = var.psc_backends[each.key].backend_sni
+    }
+    authentication_config = "//networksecurity.googleapis.com/${google_network_security_backend_authentication_config.psc[each.key].id}"
+  }
+
   backend {
     group = google_compute_region_network_endpoint_group.psc_neg[each.key].id
   }
@@ -200,6 +252,7 @@ resource "google_compute_target_https_proxy" "https_lb" {
   name             = "edge-target-https-proxy"
   url_map          = google_compute_url_map.https_lb.id
   ssl_certificates = [google_compute_ssl_certificate.edge.id]
+  ssl_policy       = google_compute_ssl_policy.edge.id
 }
 
 resource "google_compute_global_address" "lb_ip" {

@@ -54,8 +54,10 @@ variable "subnet_cidr" {
 variable "psc_backends" {
   description = "Map of producer backends exposed via Private Service Connect. Key is a stable logical name (e.g. 'project-b')."
   type = map(object({
-    service_attachment = string
-    hosts              = list(string)
+    service_attachment   = string
+    hosts                = list(string)
+    backend_sni          = string
+    backend_trust_anchor = string
   }))
 }
 

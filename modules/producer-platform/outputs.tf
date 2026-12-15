@@ -28,3 +28,26 @@ output "gke_zone_or_region" {
   description = "Location of the GKE cluster."
   value       = google_container_cluster.primary.location
 }
+
+output "ilb_tls_certificate" {
+  description = "PEM certificate presented by the producer internal HTTPS load balancer."
+  value       = tls_self_signed_cert.ilb.cert_pem
+  sensitive   = true
+}
+
+output "ilb_tls_common_name" {
+  description = "DNS name used by the producer internal HTTPS load balancer certificate."
+  value       = var.ilb_tls_common_name
+}
+
+output "app_tls_certificate" {
+  description = "PEM certificate presented by the Flask application."
+  value       = tls_self_signed_cert.app.cert_pem
+  sensitive   = true
+}
+
+output "app_tls_private_key" {
+  description = "PEM private key for the Flask application certificate."
+  value       = tls_private_key.app.private_key_pem
+  sensitive   = true
+}

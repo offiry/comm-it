@@ -1,13 +1,27 @@
+terraform {
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 7.0"
+    }
+    tls = {
+      source  = "hashicorp/tls"
+      version = "~> 4.0"
+    }
+  }
+}
+
 # -----------------------------------------------------------------------------
 # Optional GCP Project Creation & API Enablement
 # -----------------------------------------------------------------------------
 resource "google_project" "this" {
-  count           = var.create_project ? 1 : 0
-  name            = var.project_id
-  project_id      = var.project_id
-  billing_account = var.billing_account
-  org_id          = var.org_id
-  folder_id       = var.folder_id
+  count               = var.create_project ? 1 : 0
+  name                = var.project_id
+  project_id          = var.project_id
+  billing_account     = var.billing_account
+  org_id              = var.org_id
+  folder_id           = var.folder_id
+  auto_create_network = false
 }
 
 locals {
@@ -16,9 +30,11 @@ locals {
 
 resource "google_project_service" "apis" {
   for_each = var.enable_apis ? toset([
+    "certificatemanager.googleapis.com",
     "compute.googleapis.com",
     "container.googleapis.com",
     "iam.googleapis.com",
+    "networksecurity.googleapis.com",
   ]) : toset([])
   project            = local.project_id
   service            = each.value
@@ -187,6 +203,59 @@ resource "google_container_node_pool" "primary_nodes" {
 # -----------------------------------------------------------------------------
 # Regional Internal HTTPS Load Balancer (INTERNAL_MANAGED)
 # -----------------------------------------------------------------------------
+resource "tls_private_key" "app" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "app" {
+  private_key_pem = tls_private_key.app.private_key_pem
+
+  subject {
+    common_name  = var.ilb_tls_common_name
+    organization = "GKE Internal HTTPS Workload"
+  }
+
+  dns_names = [
+    var.ilb_tls_common_name,
+    "flask-https-app.app-https.svc.cluster.local",
+  ]
+  validity_period_hours = 8760
+  is_ca_certificate     = true
+
+  allowed_uses = [
+    "key_encipherment",
+    "digital_signature",
+    "server_auth",
+  ]
+}
+
+resource "google_certificate_manager_trust_config" "ilb" {
+  project     = local.project_id
+  name        = "ilb-backend-trust"
+  location    = "global"
+  description = "Trust anchor for the NGINX Ingress certificate"
+
+  trust_stores {
+    trust_anchors {
+      pem_certificate = tls_self_signed_cert.app.cert_pem
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_network_security_backend_authentication_config" "ilb" {
+  project          = local.project_id
+  name             = "ilb-backend-auth"
+  location         = "global"
+  description      = "Backend TLS verification for NGINX Ingress"
+  well_known_roots = "NONE"
+  trust_config     = google_certificate_manager_trust_config.ilb.id
+
+  depends_on = [google_project_service.apis]
+}
+
 resource "google_compute_region_health_check" "ilb_https" {
   project = local.project_id
   name    = "hc-ilb-https-${var.project_name}"
@@ -210,11 +279,19 @@ resource "google_compute_region_backend_service" "ilb" {
   protocol      = "HTTPS"
   health_checks = [google_compute_region_health_check.ilb_https.id]
 
+  tls_settings {
+    sni = var.ilb_tls_common_name
+    subject_alt_names {
+      dns_name = var.ilb_tls_common_name
+    }
+    authentication_config = "//networksecurity.googleapis.com/${google_network_security_backend_authentication_config.ilb.id}"
+  }
+
   dynamic "backend" {
     for_each = var.gke_neg_ids
     content {
-      group           = backend.value
-      balancing_mode  = "RATE"
+      group                 = backend.value
+      balancing_mode        = "RATE"
       max_rate_per_endpoint = 100
     }
   }
@@ -244,6 +321,7 @@ resource "tls_self_signed_cert" "ilb" {
     organization = "Producer ILB"
   }
 
+  dns_names             = [var.ilb_tls_common_name]
   validity_period_hours = 8760
 
   allowed_uses = [
@@ -267,12 +345,23 @@ resource "google_compute_region_ssl_certificate" "ilb" {
   }
 }
 
+resource "google_compute_region_ssl_policy" "ilb" {
+  project         = local.project_id
+  name            = "ilb-https-tls-policy"
+  region          = var.region
+  profile         = "MODERN"
+  min_tls_version = "TLS_1_2"
+
+  depends_on = [google_project_service.apis]
+}
+
 resource "google_compute_region_target_https_proxy" "ilb" {
   project          = local.project_id
   name             = "proxy-ilb-https-${var.project_name}"
   region           = var.region
   url_map          = google_compute_region_url_map.ilb.id
   ssl_certificates = [google_compute_region_ssl_certificate.ilb.id]
+  ssl_policy       = google_compute_region_ssl_policy.ilb.id
 }
 
 resource "google_compute_forwarding_rule" "ilb" {
@@ -282,11 +371,11 @@ resource "google_compute_forwarding_rule" "ilb" {
   ip_protocol           = "TCP"
   load_balancing_scheme = "INTERNAL_MANAGED"
   # Required when a Global External LB connects to a Regional Internal LB over PSC
-  allow_global_access   = true
-  port_range            = "443"
-  target                = google_compute_region_target_https_proxy.ilb.id
-  network               = google_compute_network.vpc.id
-  subnetwork            = google_compute_subnetwork.gke.id
+  allow_global_access = true
+  port_range          = "443"
+  target              = google_compute_region_target_https_proxy.ilb.id
+  network             = google_compute_network.vpc.id
+  subnetwork          = google_compute_subnetwork.gke.id
 
   depends_on = [google_compute_subnetwork.proxy_only]
 }

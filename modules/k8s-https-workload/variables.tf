@@ -19,5 +19,17 @@ variable "ingress_host" {
 variable "ingress_nginx_chart_version" {
   description = "Helm chart version for ingress-nginx."
   type        = string
-  default     = "4.11.3"
+  default     = "4.11.5"
+}
+
+variable "app_tls_certificate" {
+  description = "PEM certificate used by the Flask application and trusted by NGINX."
+  type        = string
+  sensitive   = true
+}
+
+variable "app_tls_private_key" {
+  description = "PEM private key for the Flask application certificate."
+  type        = string
+  sensitive   = true
 }

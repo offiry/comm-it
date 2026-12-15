@@ -12,10 +12,10 @@ data "terraform_remote_state" "project_b" {
 module "edge_ingress" {
   source = "../../modules/edge-ingress"
 
-  project_id          = var.project_id
-  create_project      = var.create_project
-  billing_account     = var.billing_account
-  org_id              = var.org_id
+  project_id               = var.project_id
+  create_project           = var.create_project
+  billing_account          = var.billing_account
+  org_id                   = var.org_id
   folder_id                = var.folder_id
   region                   = var.region
   allowed_source_ip_ranges = var.allowed_source_ip_ranges
@@ -23,8 +23,10 @@ module "edge_ingress" {
 
   psc_backends = {
     project-b = {
-      service_attachment = data.terraform_remote_state.project_b.outputs.psc_service_attachment
-      hosts              = ["b.example.com"]
+      service_attachment   = data.terraform_remote_state.project_b.outputs.psc_service_attachment
+      hosts                = ["b.example.com"]
+      backend_sni          = data.terraform_remote_state.project_b.outputs.ilb_tls_common_name
+      backend_trust_anchor = data.terraform_remote_state.project_b.outputs.ilb_tls_certificate
     }
   }
 }

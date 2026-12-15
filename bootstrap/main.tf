@@ -31,7 +31,7 @@ variable "allowed_branch_ref" {
 }
 
 variable "folder_id" {
-  description = "Optional GCP Folder ID where the CI service account is granted least-privilege project/infra roles."
+  description = "Optional GCP Folder ID where the CI service account is granted deployment project/infra roles."
   type        = string
   default     = null
 }
@@ -46,6 +46,18 @@ variable "billing_account" {
   description = "Optional GCP Billing Account ID where the CI service account is granted roles/billing.user."
   type        = string
   default     = null
+}
+
+variable "enable_project_creation" {
+  description = "Grant projectCreator so Terraform can create projects. The creator receives project-owner access."
+  type        = bool
+  default     = true
+}
+
+variable "enable_project_iam_admin" {
+  description = "Grant projectIamAdmin for Terraform-managed project IAM bindings. This role can grant additional roles."
+  type        = bool
+  default     = false
 }
 
 provider "google" {
@@ -119,11 +131,9 @@ resource "google_storage_bucket_iam_member" "ci_state_admin" {
   member = "serviceAccount:${google_service_account.tf_ci.email}"
 }
 
-# Optional: Least-privilege IAM roles for the CI/CD Service Account (no roles/owner)
+# Optional deployment IAM roles for the CI/CD Service Account (broad, not least-privilege)
 locals {
   ci_infra_roles = toset([
-    "roles/resourcemanager.projectCreator",
-    "roles/resourcemanager.projectIamAdmin",
     "roles/serviceusage.serviceUsageAdmin",
     "roles/compute.networkAdmin",
     "roles/compute.securityAdmin",
@@ -134,6 +144,20 @@ locals {
   ])
 }
 
+resource "google_folder_iam_member" "ci_project_creator" {
+  count  = var.enable_project_creation && var.folder_id != null ? 1 : 0
+  folder = "folders/${var.folder_id}"
+  role   = "roles/resourcemanager.projectCreator"
+  member = "serviceAccount:${google_service_account.tf_ci.email}"
+}
+
+resource "google_folder_iam_member" "ci_project_iam_admin" {
+  count  = var.enable_project_iam_admin && var.folder_id != null ? 1 : 0
+  folder = "folders/${var.folder_id}"
+  role   = "roles/resourcemanager.projectIamAdmin"
+  member = "serviceAccount:${google_service_account.tf_ci.email}"
+}
+
 resource "google_folder_iam_member" "ci_folder_roles" {
   for_each = var.folder_id != null ? local.ci_infra_roles : toset([])
   folder   = "folders/${var.folder_id}"
@@ -142,9 +166,16 @@ resource "google_folder_iam_member" "ci_folder_roles" {
 }
 
 resource "google_organization_iam_member" "ci_org_project_creator" {
-  count  = var.org_id != null && var.folder_id == null ? 1 : 0
+  count  = var.enable_project_creation && var.org_id != null && var.folder_id == null ? 1 : 0
   org_id = var.org_id
   role   = "roles/resourcemanager.projectCreator"
+  member = "serviceAccount:${google_service_account.tf_ci.email}"
+}
+
+resource "google_organization_iam_member" "ci_org_project_iam_admin" {
+  count  = var.enable_project_iam_admin && var.org_id != null && var.folder_id == null ? 1 : 0
+  org_id = var.org_id
+  role   = "roles/resourcemanager.projectIamAdmin"
   member = "serviceAccount:${google_service_account.tf_ci.email}"
 }
 

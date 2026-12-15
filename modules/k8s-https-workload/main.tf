@@ -15,44 +15,27 @@ resource "helm_release" "ingress_nginx" {
   namespace        = "ingress-nginx"
   create_namespace = true
 
-  set {
-    name  = "controller.service.type"
-    value = "ClusterIP"
-  }
-
-  # Exposes a GKE standalone NEG on port 443 for the Regional Internal HTTPS LB
-  set {
-    name  = "controller.service.annotations.cloud\\.google\\.com/neg"
-    value = jsonencode({ exposed_ports = { "443" = {} } })
-  }
+  values = [
+    yamlencode({
+      controller = {
+        service = {
+          type = "ClusterIP"
+          annotations = {
+            "cloud.google.com/neg" = {
+              exposed_ports = {
+                "443" = {}
+              }
+            }
+          }
+        }
+      }
+    })
+  ]
 }
 
 # -----------------------------------------------------------------------------
 # TLS Certificates (End-to-End HTTPS inside GKE: Ingress + Flask App)
 # -----------------------------------------------------------------------------
-resource "tls_private_key" "app" {
-  algorithm = "RSA"
-  rsa_bits  = 2048
-}
-
-resource "tls_self_signed_cert" "app" {
-  private_key_pem = tls_private_key.app.private_key_pem
-
-  subject {
-    common_name  = var.ingress_host
-    organization = "GKE Internal HTTPS Workload"
-  }
-
-  dns_names             = [var.ingress_host, "${var.app_name}.${var.namespace}.svc.cluster.local"]
-  validity_period_hours = 8760
-
-  allowed_uses = [
-    "key_encipherment",
-    "digital_signature",
-    "server_auth",
-  ]
-}
-
 resource "kubernetes_secret" "app_tls" {
   metadata {
     name      = "${var.app_name}-tls"
@@ -62,8 +45,9 @@ resource "kubernetes_secret" "app_tls" {
   type = "kubernetes.io/tls"
 
   data = {
-    "tls.crt" = tls_self_signed_cert.app.cert_pem
-    "tls.key" = tls_private_key.app.private_key_pem
+    "tls.crt" = var.app_tls_certificate
+    "tls.key" = var.app_tls_private_key
+    "ca.crt"  = var.app_tls_certificate
   }
 }
 
@@ -220,8 +204,14 @@ resource "kubernetes_ingress_v1" "flask_app" {
     namespace = kubernetes_namespace.this.metadata[0].name
     annotations = {
       # Enforces HTTPS between NGINX Ingress and the Flask backend pod
-      "nginx.ingress.kubernetes.io/backend-protocol" = "HTTPS"
-      "nginx.ingress.kubernetes.io/ssl-redirect"     = "true"
+      "nginx.ingress.kubernetes.io/backend-protocol"       = "HTTPS"
+      "nginx.ingress.kubernetes.io/ssl-redirect"           = "true"
+      "nginx.ingress.kubernetes.io/proxy-ssl-name"         = var.ingress_host
+      "nginx.ingress.kubernetes.io/proxy-ssl-server-name"  = "on"
+      "nginx.ingress.kubernetes.io/proxy-ssl-secret"       = "${kubernetes_namespace.this.metadata[0].name}/${kubernetes_secret.app_tls.metadata[0].name}"
+      "nginx.ingress.kubernetes.io/proxy-ssl-protocols"    = "TLSv1.2 TLSv1.3"
+      "nginx.ingress.kubernetes.io/proxy-ssl-verify"       = "on"
+      "nginx.ingress.kubernetes.io/proxy-ssl-verify-depth" = "1"
     }
   }
 

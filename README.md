@@ -1,6 +1,6 @@
 # Multi-Project GCP End-to-End HTTPS Architecture (Terraform Only)
 
-This repository implements a **100% Terraform-managed**, zero-trust, multi-project GCP architecture with HTTPS on each network hop. The current implementation routes to producers by hostname. This README also documents a proposed alternative that uses one shared hostname (for example, `api.example.com`) and routes by URL path.
+This repository implements a **100% Terraform-managed**, multi-project GCP architecture with HTTPS and backend certificate verification on each network hop. The current implementation routes to producers by hostname. This README also documents a proposed alternative that uses one shared hostname (for example, `api.example.com`) and routes by URL path.
 
 ### Current topology (implemented): one hostname per producer
 ```text
@@ -50,14 +50,14 @@ Project C is illustrative of a future producer; the current repository contains 
 | Hop | From → To | Mechanism |
 |---|---|---|
 | **1** | External User → External LB | `google_compute_target_https_proxy` with a certificate for the configured frontend hostname (currently `b.example.com`; `api.example.com` in the proposed alternative), protected by Cloud Armor |
-| **2** | External LB → PSC → Internal LB | External `google_compute_backend_service` sets `protocol = "HTTPS"`, re-encrypting traffic over the PSC NEG |
-| **3** | Internal LB → GKE NGINX Ingress | Regional `google_compute_region_backend_service` (`INTERNAL_MANAGED`) sets `protocol = "HTTPS"` + `https_health_check` targeting GKE's standalone NEG on port `443` |
-| **4** | NGINX Ingress → Flask Pod | `kubernetes_ingress_v1` sets `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"`, forwarding TLS traffic to Gunicorn/Flask listening on port `8443` with a mounted `kubernetes.io/tls` Secret |
+| **2** | External LB → PSC → Internal LB | External `google_compute_backend_service` sets `protocol = "HTTPS"` and verifies the producer ILB certificate with SNI, SAN, and a Certificate Manager trust anchor |
+| **3** | Internal LB → GKE NGINX Ingress | Regional `google_compute_region_backend_service` (`INTERNAL_MANAGED`) sets `protocol = "HTTPS"` and verifies the NGINX certificate with SNI, SAN, and a Certificate Manager trust anchor |
+| **4** | NGINX Ingress → Flask Pod | `kubernetes_ingress_v1` sets `backend-protocol: "HTTPS"` and enables `proxy-ssl-verify`; NGINX verifies the Flask certificate before forwarding to Gunicorn on port `8443` |
 
 In the current implementation, the hostname distinguishes producers. In the proposed alternative, all producers share `api.example.com` and the edge URL map selects a producer using the path prefix.
 
 ### Packet Journey: External User to Flask Pod
-There are **four separate TLS connections**. Each load balancer or proxy terminates its incoming TLS connection and, where configured, originates a new TLS connection to the next hop. PSC transports the second connection; PSC itself does not terminate TLS.
+There are **four separate TLS connections**. Each load balancer or proxy terminates its incoming TLS connection and originates a new TLS connection to the next hop. PSC transports the second connection; PSC itself does not terminate TLS. Both load balancers enforce TLS 1.2 or newer with a `MODERN` SSL policy, and each backend connection verifies the next hop's certificate identity.
 
 | Step | Connection and TLS | Address behavior |
 |---|---|---|
@@ -104,10 +104,10 @@ Unlike a L3/L4 VPC firewall (which only checks IPs and ports), **Cloud Armor** i
 - **Priority `2147483646` (Optional IP Allowlist):** Allows `var.allowed_source_ip_ranges` (configured in `projects/edge-project-a/variables.tf`). By default this is `["*"]` (public internet access after WAF inspection, matching the external user in the diagram). To restrict access exclusively to corporate VPN / Zscaler egress IPs, override `allowed_source_ip_ranges = ["<CIDR>"]`.
 - **Priority `2147483647` (Default Deny):** `deny(403)` for any source IP not matched by `allowed_source_ip_ranges`.
 
-### GKE Node Security: Dedicated Service Account (Least Privilege)
+### GKE Node Security: Dedicated Service Account
 GKE nodes are Compute Engine VMs that need a GCP Service Account to push logs/metrics to Cloud Logging & Monitoring, pull container images, and register with the control plane.
 - **Why not the default Compute Engine SA?** If `service_account` is omitted, GKE attaches the default Compute Engine Service Account, which carries `roles/editor` (near-admin access across the entire project). Any compromised pod querying the node metadata server could inherit those permissions.
-- **What we do instead (`modules/producer-platform/main.tf`):** Create a dedicated `google_service_account.gke_nodes` bound only to `roles/container.defaultNodeServiceAccount` (minimum permissions for node telemetry and image pulls).
+- **What we do instead (`modules/producer-platform/main.tf`):** Create a dedicated `google_service_account.gke_nodes` and grant `roles/container.defaultNodeServiceAccount`. This reduces the risk of using the default Editor service account, but it is not a claim of zero-trust or a fully least-privilege deployment.
 
 ---
 
@@ -154,8 +154,9 @@ Each stack under `projects/` has its own `backend.tf` pointing to a central GCS 
 ### State Bucket Hardening & Workload Identity Federation (WIF)
 In `bootstrap/main.tf`, the GCS state bucket is protected so **only the CI/CD workflow on the protected branch can read/modify state**:
 - **Keyless CI/CD via WIF:** A `google_iam_workload_identity_pool` + OIDC provider for GitHub Actions restricts `attribute_condition` to both `var.github_repository` **and** `var.allowed_branch_ref` (default `refs/heads/main`). No long-lived JSON service account keys exist.
-- **Least-Privilege IAM (Why No Broad Human State Reader Group):**
-  - `roles/storage.objectAdmin` on the state bucket is granted **only** to the CI/CD Service Account (`tf_ci`), along with optional least-privilege folder/org/billing bindings (`projectCreator`, `projectIamAdmin`, `serviceUsageAdmin`, `compute.*`, `container.admin`, `iam.serviceAccountAdmin`, `iam.serviceAccountUser`, `billing.user`) when `folder_id` / `org_id` / `billing_account` are provided.
+- **Privileged CI IAM (Why No Broad Human State Reader Group):**
+  - `roles/storage.objectAdmin` on the state bucket is granted **only** to the CI/CD Service Account (`tf_ci`), along with folder/org/billing bindings (`serviceUsageAdmin`, `compute.*`, `container.admin`, `iam.serviceAccountAdmin`, `iam.serviceAccountUser`, `billing.user`) when `folder_id` / `org_id` / `billing_account` are provided.
+  - `roles/resourcemanager.projectCreator` is enabled by default because this repository creates Project A and Project B with Terraform. The project creator receives project-owner access. `roles/resourcemanager.projectIamAdmin` remains opt-in because it can grant additional roles; enable it only when Terraform must manage project IAM policy.
   - Broad human `storage.objectViewer` access is intentionally **not** granted, because Terraform state stores `tls_private_key` values in plaintext (`sensitive = true` hides CLI output, not state). In production, replace `tls_private_key` with Google-managed SSL certificates / `cert-manager` / Secret Manager.
 - **Bucket Safeguards:**
   - `uniform_bucket_level_access = true` & `public_access_prevention = "enforced"`
@@ -300,7 +301,7 @@ PSC is **unidirectional** (Consumer → Producer). Two pure consumers cannot ini
   GKE ◄── ILB ◄── PSC Service Attachment ◄──────── PSC Endpoint (outbound) ◄── GKE Pod
 ```
 
-- *(Alternative: **VPC Peering** or **Network Connectivity Center** if full L3 pod/VM IP routing is needed instead of specific HTTPS services — though Mutual PSC is preferred for zero-trust and supports overlapping VPC CIDRs.)*
+- *(Alternative: **VPC Peering** or **Network Connectivity Center** if full L3 pod/VM IP routing is needed instead of specific HTTPS services — though Mutual PSC is preferred for private service isolation and supports overlapping VPC CIDRs.)*
 
 ### Multiple GKE Clusters Under the Same VPC (NEGs + Internal HTTPS LB)
 Because a GCP VPC is global and supports multiple secondary IP ranges, a single producer VPC (e.g., VPC B) can host **2 or more GKE clusters** (for workload/compliance isolation, blue/green GKE upgrades, or multi-region clusters).
@@ -332,6 +333,7 @@ PSC Service Attachment ──► Internal HTTPS LB (VPC B)
 - **Operational Complexity:** Every producer VPC requires 2 dedicated special-purpose subnets (`REGIONAL_MANAGED_PROXY` and `PRIVATE_SERVICE_CONNECT`), and TLS certificates must be managed/rotated at every hop.
 
 ### Demo-Oriented Choices vs. Real `dev`/`staging`/`prod`
+- **Ingress NGINX and Gateway API (current plus future migration):** The current implementation deliberately keeps ingress-nginx for compatibility and pins chart `4.11.5`, which contains the CVE-2025-1974 fixes. Ingress NGINX was retired in March 2026 and no longer receives fixes, so this is not a long-term production controller. A future migration should replace it with GKE Gateway API and a maintained Gateway controller, move the standalone NEG/route integration to the Gateway implementation, and retain the existing internal load-balancer/backend certificate verification. The repository documents the target migration but does not yet implement it.
 - **Artifact Registry for app images and Helm charts (proposed; not implemented):** The current `modules/k8s-https-workload/main.tf` runs `python:3.12-slim`, installs Flask/Gunicorn when the Pod starts, and downloads `ingress-nginx` from its upstream Helm repository. A production design should build and publish immutable artifacts in CI, then deploy them from Artifact Registry:
 
   ```text
@@ -482,13 +484,13 @@ Because of this NAT boundary, VPC B never needs to route `10.10.0.0/24`, and ove
 
 ## 8. Deployment Order
 
-### Prerequisites & Assumptions (Nothing Exists Beforehand)
-By default (`create_project = true`, `enable_apis = true`), Terraform creates **Project A** and **Project B** from scratch via `google_project` and enables `compute.googleapis.com`, `container.googleapis.com`, and `iam.googleapis.com` via `google_project_service`.
+### Prerequisites & Assumptions
+By default (`create_project = true`, `enable_apis = true`), Terraform creates **Project A** and **Project B** and enables the required Compute, GKE, IAM, Certificate Manager, and Network Security APIs. The organization/folder administrator must grant `projectCreator` and accept that the project creator receives project-owner access.
 
 **Assumptions:**
 - **Billing Account (`billing_account`) already exists:** A GCP Billing Account cannot be created by Terraform (it requires payment/invoice setup in the GCP Console) and is required to enable APIs and provision GKE/Load Balancers.
 - **Organization ID (`org_id`) & Folder ID (`folder_id`) are optional:** An `org_id` (if used) exists beforehand via Google Workspace / Cloud Identity; a `folder_id` can either be pre-existing or created via `google_folder` if an `org_id` is present. Leaving both `null` works for standalone accounts with a valid `billing_account`.
-- **Permissions:** The identity running Terraform has `roles/resourcemanager.projectCreator` and `roles/billing.user` (or `create_project = false` is set to deploy into pre-existing sandbox projects).
+- **Permissions:** The identity running Terraform has `roles/resourcemanager.projectCreator` and `roles/billing.user`. Set `create_project = false` only when deploying into pre-existing projects and grant the equivalent project-level permissions separately.
 
 1. **Bootstrap State & WIF** (one-time, in your seed/admin project):
    ```bash
