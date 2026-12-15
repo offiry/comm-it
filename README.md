@@ -1,5 +1,10 @@
 # Multi-Project GCP End-to-End HTTPS Architecture (Terraform Only)
 
+### Requested Architecture Diagram
+This is the architecture diagram requested for the assignment. Everything below implements it with HTTPS all the way through, from the external user to the app.
+
+![Requested architecture: external user, Cloud Armor and external HTTPS load balancer in Project A, Private Service Connect, then internal HTTPS load balancer, GKE, NGINX Ingress and the Flask app in Project B](docs/images/requested-architecture.png)
+
 This repository implements a **100% Terraform-managed**, multi-project GCP architecture with HTTPS and backend certificate verification on each network hop. The current implementation routes to producers by hostname. This README also documents a proposed alternative that uses one shared hostname (for example, `api.example.com`) and routes by URL path.
 
 ### Current topology (implemented): one hostname per producer
