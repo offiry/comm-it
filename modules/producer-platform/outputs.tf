@@ -40,14 +40,26 @@ output "ilb_tls_common_name" {
   value       = var.ilb_tls_common_name
 }
 
+output "ingress_tls_certificate" {
+  description = "PEM leaf certificate presented by NGINX Ingress to the internal load balancer (signed by the internal demo CA)."
+  value       = tls_locally_signed_cert.ingress.cert_pem
+  sensitive   = true
+}
+
+output "ingress_tls_private_key" {
+  description = "PEM private key for the NGINX Ingress certificate."
+  value       = tls_private_key.ingress.private_key_pem
+  sensitive   = true
+}
+
 output "app_tls_certificate" {
-  description = "PEM leaf certificate presented by NGINX Ingress and the Flask application (signed by the internal demo CA)."
+  description = "PEM leaf certificate presented by the Flask application to NGINX Ingress (signed by the internal demo CA)."
   value       = tls_locally_signed_cert.app.cert_pem
   sensitive   = true
 }
 
 output "app_tls_private_key" {
-  description = "PEM private key for the application certificate."
+  description = "PEM private key for the Flask application certificate."
   value       = tls_private_key.app.private_key_pem
   sensitive   = true
 }

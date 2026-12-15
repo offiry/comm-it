@@ -22,8 +22,20 @@ variable "ingress_nginx_chart_version" {
   default     = "4.11.5"
 }
 
+variable "ingress_tls_certificate" {
+  description = "PEM certificate NGINX Ingress presents to the internal load balancer."
+  type        = string
+  sensitive   = true
+}
+
+variable "ingress_tls_private_key" {
+  description = "PEM private key for the NGINX Ingress certificate."
+  type        = string
+  sensitive   = true
+}
+
 variable "app_tls_certificate" {
-  description = "PEM certificate used by the Flask application and trusted by NGINX."
+  description = "PEM certificate the Flask application presents to NGINX Ingress."
   type        = string
   sensitive   = true
 }
@@ -34,8 +46,8 @@ variable "app_tls_private_key" {
   sensitive   = true
 }
 
-variable "app_tls_ca" {
-  description = "PEM certificate of the CA that signed app_tls_certificate; NGINX uses it to verify the Flask certificate."
+variable "tls_ca_certificate" {
+  description = "PEM certificate of the internal CA; NGINX uses it to verify the Flask certificate."
   type        = string
   sensitive   = true
 }

@@ -56,6 +56,24 @@ Project C is illustrative of a future producer; the current repository contains 
 
 In the current implementation, the hostname distinguishes producers. In the proposed alternative, all producers share `api.example.com` and the edge URL map selects a producer using the path prefix.
 
+### Certificates: Who Serves What
+
+There are **four TLS connections** and **five certificates**: four leaf certificates that servers present, plus one internal CA certificate that is never presented and is only used to verify the internal leaves.
+
+| Hop | TLS client (verifies) | TLS server (presents) | Certificate presented | Name checked | Verified against |
+|---|---|---|---|---|---|
+| **1** | External user (browser / `curl`) | Global external HTTPS LB (Project A) | `tls_self_signed_cert.edge` (self-signed) | `b.example.com` | Nothing trusts it, so clients warn (`curl -k` for testing) |
+| **2** | Global external HTTPS LB (Project A) | Regional internal HTTPS LB (Project B), reached over PSC | `tls_locally_signed_cert.ilb` | SNI/SAN `b.example.com` | Internal CA, via Project A's global trust config + backend authentication config |
+| **3** | Regional internal HTTPS LB (Project B) | NGINX Ingress controller | `tls_locally_signed_cert.ingress` (Secret `flask-https-app-ingress-tls`) | SNI/SAN `b.example.com` | Internal CA, via Project B's **regional** trust config + backend authentication config |
+| **4** | NGINX Ingress controller | Flask / Gunicorn pod (port `8443`) | `tls_locally_signed_cert.app` (Secret `flask-https-app-tls`) | `flask-https-app.app-https.svc.cluster.local` | Internal CA (`ca.crt` in the ingress Secret, `proxy-ssl-verify on`) |
+
+**Where each certificate is created and who knows the CA:**
+- **Frontend certificate:** created in Project A (`modules/edge-ingress`), self-signed because the demo has no real domain. With a real domain, replace it with a Google-managed certificate.
+- **Internal CA and the three internal leaves:** created in Project B (`modules/producer-platform`). The CA **private key** exists only in Project B's Terraform state.
+- **Project A** reads only the CA's **public certificate** from Project B's remote state (`tls_ca_certificate`) and uses it as its trust anchor. It can verify Project B's load balancer, but it cannot issue certificates.
+- **The `k8s/` stack** reads the NGINX and Flask certificates and the CA certificate from Project B's `infra/` state and stores them as Kubernetes Secrets.
+- **Health checks** (Google probers → NGINX on `443`) use HTTPS but do not verify certificates; Google health checks don't support backend certificate verification.
+
 ### Packet Journey: External User to Flask Pod
 There are **four separate TLS connections**. Each load balancer or proxy terminates its incoming TLS connection and originates a new TLS connection to the next hop. PSC transports the second connection; PSC itself does not terminate TLS. Both load balancers enforce TLS 1.2 or newer with a `MODERN` SSL policy, and each backend connection verifies the next hop's certificate identity.
 
@@ -429,7 +447,7 @@ PSC Service Attachment ──► Internal HTTPS LB (VPC B)
   ```
 
   The CI pipeline builds/pushes the image and packages/pushes the chart; Terraform deploys a pinned chart version. When converting the current Terraform-managed Kubernetes resources to a Helm application chart, remove the corresponding direct `kubernetes_*` resources so Terraform and Helm do not both manage the same objects.
-- **Internal certificates (demo CA):** `modules/producer-platform` creates a small private CA with the `tls` provider and signs two leaf certificates with it: one for the internal load balancer (hop 2) and one shared by NGINX Ingress and Flask (hops 3 and 4). Google Cloud backend authenticated TLS requires the trust anchor to be a CA certificate and the certificate a backend presents to be a non-CA leaf, so self-signed leaf certificates cannot be used as trust anchors. The CA private key lives in Terraform state; in production, use Certificate Authority Service or cert-manager instead.
+- **Internal certificates (demo CA):** `modules/producer-platform` creates a small private CA with the `tls` provider and signs three leaf certificates with it: one for the internal load balancer (hop 2), one for NGINX Ingress (hop 3) and one for Flask (hop 4). See [Certificates: Who Serves What](#certificates-who-serves-what). Google Cloud backend authenticated TLS requires the trust anchor to be a CA certificate and the certificate a backend presents to be a non-CA leaf, so self-signed leaf certificates cannot be used as trust anchors. The CA private key lives in Project B's Terraform state; in production, use Certificate Authority Service or cert-manager instead.
 - **Backend verification through PSC (verify on first deploy):** Google's documentation does not state explicitly whether backend authenticated TLS is supported when the backend is a Private Service Connect NEG. If `terraform apply` in `projects/edge-project-a` rejects the `tls_settings.authentication_config` on `bs-psc-*`, remove that block: hop 2 then stays encrypted with TLS 1.2+ but is not certificate-verified.
 - **Frontend TLS Certificate:** The frontend certificate (`google_compute_ssl_certificate.edge`) is self-signed. Its SANs match the configured hostname(s), but browsers still won't trust its issuer. For a real public service, use a publicly trusted or **Google-managed certificate** (`google_compute_managed_ssl_certificate`) with DNS configured. The current approach is demo-oriented so the stack works out of the box without owning a domain.
 

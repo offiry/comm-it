@@ -123,3 +123,9 @@ variable "ilb_tls_common_name" {
   type        = string
   default     = "internal.example.com"
 }
+
+variable "app_service_dns_name" {
+  description = "In-cluster DNS name of the Flask Service (<service>.<namespace>.svc.cluster.local). Used as the Flask certificate's name and verified by NGINX."
+  type        = string
+  default     = "flask-https-app.app-https.svc.cluster.local"
+}

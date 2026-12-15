@@ -35,14 +35,26 @@ output "ilb_tls_common_name" {
   value       = module.producer_platform.ilb_tls_common_name
 }
 
+output "ingress_tls_certificate" {
+  description = "NGINX Ingress leaf certificate, read by k8s/."
+  value       = module.producer_platform.ingress_tls_certificate
+  sensitive   = true
+}
+
+output "ingress_tls_private_key" {
+  description = "NGINX Ingress private key, read by k8s/."
+  value       = module.producer_platform.ingress_tls_private_key
+  sensitive   = true
+}
+
 output "app_tls_certificate" {
-  description = "Application leaf certificate, read by k8s/."
+  description = "Flask application leaf certificate, read by k8s/."
   value       = module.producer_platform.app_tls_certificate
   sensitive   = true
 }
 
 output "app_tls_private_key" {
-  description = "Application private key, read by k8s/."
+  description = "Flask application private key, read by k8s/."
   value       = module.producer_platform.app_tls_private_key
   sensitive   = true
 }

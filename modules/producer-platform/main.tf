@@ -204,7 +204,7 @@ resource "google_container_node_pool" "primary_nodes" {
 # Regional Internal HTTPS Load Balancer (INTERNAL_MANAGED)
 # -----------------------------------------------------------------------------
 # -----------------------------------------------------------------------------
-# Private demo CA: signs the ILB and NGINX/Flask certificates so each backend
+# Private demo CA: signs the ILB, NGINX and Flask certificates so each backend
 # hop can verify the next one. GCP backend authenticated TLS requires the trust
 # anchor to be a CA certificate and the served certificate to be a non-CA leaf.
 # -----------------------------------------------------------------------------
@@ -232,7 +232,39 @@ resource "tls_self_signed_cert" "ca" {
   ]
 }
 
-# Leaf certificate served by NGINX Ingress (hop 3) and by Flask (hop 4)
+# Leaf certificate served by NGINX Ingress to the internal load balancer (hop 3)
+resource "tls_private_key" "ingress" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_cert_request" "ingress" {
+  private_key_pem = tls_private_key.ingress.private_key_pem
+
+  subject {
+    common_name  = var.ilb_tls_common_name
+    organization = "GKE NGINX Ingress"
+  }
+
+  dns_names = [var.ilb_tls_common_name]
+}
+
+resource "tls_locally_signed_cert" "ingress" {
+  cert_request_pem   = tls_cert_request.ingress.cert_request_pem
+  ca_private_key_pem = tls_private_key.ca.private_key_pem
+  ca_cert_pem        = tls_self_signed_cert.ca.cert_pem
+
+  validity_period_hours = 8760
+
+  allowed_uses = [
+    "key_encipherment",
+    "digital_signature",
+    "server_auth",
+  ]
+}
+
+# Leaf certificate served by Flask/Gunicorn to NGINX Ingress (hop 4).
+# Its name is the Flask Service's in-cluster DNS name, which NGINX checks.
 resource "tls_private_key" "app" {
   algorithm = "RSA"
   rsa_bits  = 2048
@@ -242,14 +274,11 @@ resource "tls_cert_request" "app" {
   private_key_pem = tls_private_key.app.private_key_pem
 
   subject {
-    common_name  = var.ilb_tls_common_name
-    organization = "GKE Internal HTTPS Workload"
+    common_name  = var.app_service_dns_name
+    organization = "GKE Flask HTTPS Workload"
   }
 
-  dns_names = [
-    var.ilb_tls_common_name,
-    "flask-https-app.app-https.svc.cluster.local",
-  ]
+  dns_names = [var.app_service_dns_name]
 }
 
 resource "tls_locally_signed_cert" "app" {
