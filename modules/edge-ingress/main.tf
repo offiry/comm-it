@@ -221,6 +221,7 @@ resource "google_compute_backend_service" "psc" {
     subject_alt_names {
       dns_name = var.psc_backends[each.key].backend_sni
     }
+    # Remove this line if PSC NEG backend authentication is rejected:
     authentication_config = "//networksecurity.googleapis.com/${google_network_security_backend_authentication_config.psc[each.key].id}"
   }
 
